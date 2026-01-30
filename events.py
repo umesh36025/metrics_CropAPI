@@ -22,7 +22,11 @@ from Admin import calculate_area_hectares
 import os, json
 
 raw = os.environ["EE_SERVICE_ACCOUNT_JSON"]
-service_account = raw if isinstance(raw, dict) else json.loads(raw)
+
+if isinstance(raw, str):
+    service_account = raw
+else:
+    service_account = json.dumps(raw)
 
 ee.Initialize(ee.ServiceAccountCredentials(None, key_data=service_account))
 
@@ -2384,5 +2388,6 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", 8000)),
         reload=False
     )
+
 
 
