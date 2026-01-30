@@ -15,8 +15,11 @@ from events import calculate_brix_sugar_stats1,get_brix_recovery_sugar_yield_ima
 # ------------------------------
 import os, json
 
-service_account = json.loads(os.environ["EE_SERVICE_ACCOUNT_JSON"])
+raw = os.environ["EE_SERVICE_ACCOUNT_JSON"]
+service_account = raw if isinstance(raw, dict) else json.loads(raw)
+
 ee.Initialize(ee.ServiceAccountCredentials(None, key_data=service_account))
+
 
 
 try:
@@ -1161,3 +1164,4 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", 8000)),
         reload=False
     )
+
