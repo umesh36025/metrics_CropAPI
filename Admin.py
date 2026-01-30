@@ -19,8 +19,9 @@ from geopy.distance import geodesic
 from shared_services import PlotSyncService
 import os, json
 
+raw = os.environ["EE_SERVICE_ACCOUNT_JSON"]
+service_account = raw if isinstance(raw, dict) else json.loads(raw)
 
-service_account = json.loads(os.environ["EE_SERVICE_ACCOUNT_JSON"])
 ee.Initialize(ee.ServiceAccountCredentials(None, key_data=service_account))
 
 
@@ -1808,4 +1809,5 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", 8000)),
         reload=False
     )
+
 
