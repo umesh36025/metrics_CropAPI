@@ -20,13 +20,6 @@ ee.Initialize(ee.ServiceAccountCredentials(None, key_data=service_account))
 
 
 
-# Initialize Earth Engine
-try:
-    ee.Authenticate()
-    ee.Initialize(project="arctic-hybrid-462806-c9")
-except Exception as e:
-    print(f"Warning: Earth Engine initialization failed: {e}")
-
 # Initialize plot sync service
 plot_sync_service = PlotSyncService()
 
@@ -854,4 +847,5 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", 8000)),
         reload=False
     )
+
 
