@@ -13,8 +13,11 @@ import math
 from shared_services import PlotSyncService
 import os, json
 
-service_account = json.loads(os.environ["EE_SERVICE_ACCOUNT_JSON"])
+raw = os.environ["EE_SERVICE_ACCOUNT_JSON"]
+service_account = raw if isinstance(raw, dict) else json.loads(raw)
+
 ee.Initialize(ee.ServiceAccountCredentials(None, key_data=service_account))
+
 
 
 # Initialize Earth Engine
@@ -851,3 +854,4 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", 8000)),
         reload=False
     )
+
