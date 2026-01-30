@@ -5,8 +5,7 @@ from cachetools import TTLCache
 from fastapi import FastAPI, Query, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 import httpx, uvicorn,os
-from cachetools import TTLCache
-import os
+from cachetools import TTLCache 
 
 
 
@@ -135,9 +134,8 @@ async def get_curr_weather(
 
 
 if __name__ == "__main__":
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 8000)),
-        reload=False
-    )
+
+
+    port = int(os.environ["PORT"])
+    uvicorn.run(app, host="0.0.0.0", port=port)
+
