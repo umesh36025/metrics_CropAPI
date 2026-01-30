@@ -25,12 +25,6 @@ service_account = raw if isinstance(raw, dict) else json.loads(raw)
 ee.Initialize(ee.ServiceAccountCredentials(None, key_data=service_account))
 
 
-# Initialize Earth Engine - move this to the top
-try:
-    ee.Authenticate()
-    ee.Initialize(project="arctic-hybrid-462806-c9")
-except Exception as e:
-    print(f"Warning: Earth Engine initialization failed: {e}")
 
 # Pydantic models for request/response  
 class PlotInfo(BaseModel):
@@ -1809,5 +1803,6 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", 8000)),
         reload=False
     )
+
 
 
