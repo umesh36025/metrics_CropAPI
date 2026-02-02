@@ -2381,13 +2381,14 @@ async def refresh_from_django():
 # Run Server
 # -------------------------------
 if __name__ == "__main__":
-    init_events_runtime()
+    
     uvicorn.run(
         app,
         host="0.0.0.0",
         port=int(os.environ.get("PORT", 8000)),
         reload=False
     )
+
 
 
 
