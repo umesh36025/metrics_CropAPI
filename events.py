@@ -30,18 +30,11 @@ else:
 
 ee.Initialize(ee.ServiceAccountCredentials(None, key_data=service_account))
 
- 
-plot_sync_service = None
-plot_dict = {}
 
-def init_events_runtime():
-    global plot_sync_service, plot_dict
-    try:
-        ee.Initialize(project="arctic-hybrid-462806-c9")
-    except Exception:
-        pass
-    plot_sync_service = PlotSyncService()
-    plot_dict = plot_sync_service.get_plots_dict()
+plot_sync_service = PlotSyncService()
+
+plot_dict = plot_sync_service.get_plots_dict()
+
 
 
 print(f"ðŸš€ events.py startup: Loaded {len(plot_dict)} plots from Django")
@@ -2388,6 +2381,7 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", 8000)),
         reload=False
     )
+
 
 
 
