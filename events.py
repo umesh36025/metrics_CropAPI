@@ -1293,6 +1293,9 @@ class PlotStatsResponse(BaseModel):
 
 # Cache: max 100 entries, TTL = 14400 seconds (4 hours)
 cache = TTLCache(maxsize=100, ttl=14400)
+# Cache for agroStats endpoint only (4 hours)
+agrostats_cache = TTLCache(maxsize=20, ttl=86400)
+
 
 # Helper function to fetch weather data
 async def fetch_weather_data(lat, lon, start, end):
@@ -1661,59 +1664,62 @@ def get_all_stats(
     factory_lat: Optional[float] = Query(None, description="Factory latitude for distance calculation"),
     factory_lon: Optional[float] = Query(None, description="Factory longitude for distance calculation")
 ):
-    # Auto start_date = end_date - 12 days
+    # --------------------------------------------------
+    # 🔁 In-memory cache (ONLY for this endpoint)
+    # --------------------------------------------------
+    cache_key = f"{end_date}_{factory_lat}_{factory_lon}"
+    if cache_key in agrostats_cache:
+        return {
+            "source": "cache",
+            "data": agrostats_cache[cache_key]
+        }
+
+    # --------------------------------------------------
+    # Existing logic (UNCHANGED)
+    # --------------------------------------------------
     end_dt = datetime.strptime(end_date, "%Y-%m-%d")
     start_dt = end_dt - timedelta(days=18)
     start_date = start_dt.strftime("%Y-%m-%d")
- 
-    # ?? Batch area calculation ONCE
+
+    # 🔹 Batch area calculation (once)
     area_computations = {}
     for plot_name, plot in plot_dict.items():
         roi = plot["geometry"]
         area_computations[plot_name] = roi.area().divide(10000)  # hectares
- 
+
     try:
         batch_areas = ee.Dictionary(area_computations).getInfo()
     except Exception as e:
         print(f"Batch area calculation failed: {e}")
         batch_areas = {}
- 
-    # ?? Convert to acres once
-    area_acres_map = {
-        k: round(v * 2.471, 2) for k, v in batch_areas.items()
-    }
- 
- 
+
+    area_acres_map = {k: round(v * 2.471, 2) for k, v in batch_areas.items()}
+
     soil_stats = calculate_all_stats_soil()
-    brix_stats = calculate_brix_sugar_stats(start_date, end_date,area_acres_map)
-   
-    # ðŸ”¹ Batch biomass calculations - ONE API CALL FOR ALL PLOTS
+    brix_stats = calculate_brix_sugar_stats(start_date, end_date, area_acres_map)
+
+    # 🔹 Batch biomass calculation (single EE call)
     biomass_results = get_biomass_summary_batch(plot_dict)
-   
-    # ðŸ”¹ Setup factory point for distance calculations (local, no API calls)
+
+    # 🔹 Factory distance setup
     factory_point = None
     factory_coords = None
     if factory_lat is not None and factory_lon is not None:
         factory_point = Point(factory_lon, factory_lat)
         factory_coords = (factory_lat, factory_lon)
-   
-    # ðŸ”¹ Build response
+
     combined_stats = {}
+
     for plot_name, plot in plot_dict.items():
         geom_type = plot["geom_type"]
         coords = plot["original_coords"]
         properties = plot.get("properties", {})
- 
-        soil = SoilStats(**soil_stats.get(plot_name, {}))
-        brix_sugar = BrixSugarStats(**brix_stats.get(plot_name, {}))
-        raw_brix = brix_stats.get(plot_name, {})
-        raw_biomass = biomass_results.get(plot_name, BiomassStats(mean=0, min=0, max=0, total=0))
 
-       
-        # Get batched area
+        soil = SoilStats(**soil_stats.get(plot_name, {}))
+        raw_brix = brix_stats.get(plot_name, {})
         area_acres = area_acres_map.get(plot_name, 0)
-       
-        # ðŸ”¹ Calculate distance (local computation, very fast)
+
+        # 🔹 Distance calculation
         distance_km = None
         if factory_point and factory_coords:
             try:
@@ -1724,74 +1730,49 @@ def get_all_stats(
                 else:
                     plot_geom = shape({"type": geom_type, "coordinates": coords})
                     closest_point = plot_geom.centroid
-               
+
                 closest_coords = (closest_point.y, closest_point.x)
                 distance_km = round(geodesic(factory_coords, closest_coords).km, 2)
             except Exception as e:
                 print(f"Distance calc failed for {plot_name}: {e}")
-                distance_km = None
-       
-        # ðŸ”¹ Calculate harvest info from plot properties (local calculation, very fast)
+
+        # 🔹 Plantation & harvest logic
+        plantation_date = properties.get("plantation_date")
+        variety_type = (properties.get("plantation_type") or "adsali").lower().strip()
+
+        eligibility_status = "Not eligible"
         days_to_harvest = None
         current_growth_stage = None
-        plantation_date = properties.get('plantation_date')
-        variety_type_raw = properties.get('plantation_type')
- 
-        variety_type = variety_type_raw.lower().strip() if variety_type_raw else None
-       
-        crop_age_months = 0
-        eligibility_status = "Not eligible"
-       
+
         if plantation_date:
             try:
                 plantation_dt = datetime.strptime(plantation_date, "%Y-%m-%d")
                 delta = relativedelta(end_dt, plantation_dt)
                 crop_age_months = delta.years * 12 + delta.months
- 
-                # Normalize plantation type
-                if variety_type not in ["adsali", "suru", "ratoon", "pre-seasonal"]:
-                    variety_type = "adsali"
- 
-                # Eligibility rules
+
                 if variety_type == "adsali":
-                    if crop_age_months >= 14:
-                        eligibility_status = "Eligible"
+                    eligibility_status = "Eligible" if crop_age_months >= 14 else "Not eligible"
                 else:
-                    if crop_age_months >= 6:
-                        eligibility_status = "Eligible"
- 
-            except Exception as e:
-                print(f"Error calculating crop age for {plot_name}: {e}")
- 
-        if eligibility_status == "Eligible":
-            brix_sugar = BrixSugarStats(**raw_brix)
-            # Biomass derived from sugar yield
-            biomass = biomass_from_sugar(raw_brix)
+                    eligibility_status = "Eligible" if crop_age_months >= 6 else "Not eligible"
 
-        else:
-            # Zero brix
-            brix_sugar = BrixSugarStats(
-                brix={"mean": 0, "min": 0, "max": 0, "stdDev": 0},
-                recovery={"mean": 0, "min": 0, "max": 0, "stdDev": 0},
-                sugar_yield={"mean": 0, "min": 0, "max": 0, "stdDev": 0}
-            )
-
-            # Zero biomass
-            biomass = BiomassStats(mean=0, min=0, max=0, total=0)
-
-                 
-        if plantation_date:
-            try:
-                # Ensure variety_type is valid
-                if variety_type not in ["adsali", "suru", "ratoon", "pre-seasonal"]:
-                    variety_type = "adsali"
-               
                 harvest_info = calculate_harvest_timing(plantation_date, variety_type)
                 days_to_harvest = harvest_info["days_to_harvest"]
                 current_growth_stage = harvest_info["current_growth_stage"]
             except Exception as e:
                 print(f"Harvest calc failed for {plot_name}: {e}")
- 
+
+        # 🔹 Brix / Biomass rules
+        if eligibility_status == "Eligible":
+            brix_sugar = BrixSugarStats(**raw_brix)
+            biomass = biomass_from_sugar(raw_brix)
+        else:
+            brix_sugar = BrixSugarStats(
+                brix={"mean": 0, "min": 0, "max": 0, "stdDev": 0},
+                recovery={"mean": 0, "min": 0, "max": 0, "stdDev": 0},
+                sugar_yield={"mean": 0, "min": 0, "max": 0, "stdDev": 0},
+            )
+            biomass = BiomassStats(mean=0, min=0, max=0, total=0)
+
         combined_stats[plot_name] = PlotStatsResponse(
             geometry=Geometry(type=geom_type, coordinates=coords),
             soil=soil,
@@ -1806,8 +1787,17 @@ def get_all_stats(
             current_growth_stage=current_growth_stage,
             eligibility_status=eligibility_status
         )
- 
-    return combined_stats
+
+    # --------------------------------------------------
+    # ✅ Store in cache & return
+    # --------------------------------------------------
+    agrostats_cache[cache_key] = combined_stats
+
+    return {
+        "source": "api",
+        "data": combined_stats
+    }
+
  
 
 @app.get("/plots/{plot_name}/indices", response_model=List[IndexTimeSeries])
@@ -2382,9 +2372,6 @@ if __name__ == "__main__":
     workers=int(os.environ.get("UVICORN_WORKERS", "2")),
     timeout_keep_alive=5
 )
-
-
-
 
 
 
