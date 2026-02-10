@@ -1294,7 +1294,7 @@ class PlotStatsResponse(BaseModel):
 # Cache: max 100 entries, TTL = 14400 seconds (4 hours)
 cache = TTLCache(maxsize=100, ttl=14400)
 # Cache for agroStats endpoint only (4 hours)
-agrostats_cache = TTLCache(maxsize=20, ttl=86400)
+agrostats_cache = TTLCache(maxsize=2000, ttl=86400)
 
 
 # Helper function to fetch weather data
@@ -2372,6 +2372,7 @@ if __name__ == "__main__":
     workers=int(os.environ.get("UVICORN_WORKERS", "2")),
     timeout_keep_alive=5
 )
+
 
 
 
