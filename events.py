@@ -2178,13 +2178,13 @@ async def sugarcane_harvest_endpoint(
  
     if low is not None:
         if month_diff < low:
-            status = "growing"
+            status = "Growing"
         elif low <= month_diff <= high:
-            status = "harvested" if result["has_harvest"] else "harvest_ready"
+            status = "Harvested" if result["has_harvest"] else "Harvest_ready"
         else:
-            status = "harvested" if result["has_harvest"] else "growing"
+            status = "Harvested" if result["has_harvest"] else "Growing"
     else:
-        status = "harvested" if result["has_harvest"] else "growing"
+        status = "Harvested" if result["has_harvest"] else "Growing"
  
     feature = {
         "type": "Feature",
@@ -2381,6 +2381,7 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", 8000)),
         reload=False
     )
+
 
 
 
