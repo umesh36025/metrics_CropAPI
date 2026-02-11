@@ -1514,7 +1514,7 @@ async def pest_detection_combined(
             chewing_pixel_count
             + fungi_pixel_count
             + sucking_pixel_count
-            + wilt_pixel_coun
+            + wilt_pixel_count
             + soilborne_pixel_count
         )
  
