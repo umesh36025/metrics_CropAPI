@@ -31,12 +31,35 @@ ee.Initialize(ee.ServiceAccountCredentials(None, key_data=service_account))
 
 
 plot_sync_service = PlotSyncService()
-
 plot_dict = plot_sync_service.get_plots_dict()
 
+# --------------------------------------------------------------------
+# Harvest status overrides per plot, loaded from JSON
+#   - generated locally from `UP Pilot Harvesting Logic..xlsx`
+#   - stored in `harvest_overrides.json` alongside this file
+#   - structure: { "<plot_name>": "<Status>", ... }
+# --------------------------------------------------------------------
+HARVEST_STATUS_OVERRIDES: Dict[str, str] = {}
+try:
+    _json_path = os.path.join(os.path.dirname(__file__), "harvest_overrides.json")
+    if os.path.exists(_json_path):
+        with open(_json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            HARVEST_STATUS_OVERRIDES = {
+                str(k).strip(): str(v).strip()
+                for k, v in data.items()
+                if v is not None
+            }
+            print(f"Loaded {len(HARVEST_STATUS_OVERRIDES)} harvest overrides from JSON")
+        else:
+            print("Warning: harvest_overrides.json must contain a JSON object {plot_name: status}")
+    else:
+        print("harvest_overrides.json not found; no manual harvest overrides loaded")
+except Exception as _e:
+    print(f"Warning: failed to load harvest_overrides.json: {_e}")
 
-
-print(f"ðŸš€ events.py startup: Loaded {len(plot_dict)} plots from Django")
+print(f" events.py startup: Loaded {len(plot_dict)} plots from Django")
 
 def find_plot_by_name(plot_name: str) -> Optional[Dict]:
     """Find plot by name with flexible matching"""
@@ -2292,12 +2315,17 @@ async def sugarcane_harvest_endpoint(
         if month_diff < low:
             status = "Growing"
         elif low <= month_diff <= high:
-            status = "Harvested" if result["has_harvest"] else "Harvest_ready"
+            status = "Harvested" if result["has_harvest"] else "Ready to harvest"
         else:
             status = "Harvested" if result["has_harvest"] else "Growing"
     else:
         status = "Harvested" if result["has_harvest"] else "Growing"
- 
+
+    # Excel override: if plot_name (field_id) exists in overrides, force that status
+    override_status = HARVEST_STATUS_OVERRIDES.get(plot_name)
+    if override_status:
+        status = override_status
+    
     feature = {
         "type": "Feature",
         "geometry": {
@@ -2494,11 +2522,4 @@ if __name__ == "__main__":
     workers=int(os.environ.get("UVICORN_WORKERS", "2")),
     timeout_keep_alive=5
 )
-
-
-
-
-
-
-
 
