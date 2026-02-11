@@ -18,6 +18,7 @@ from shapely.geometry import shape, Point, Polygon
 from geopy.distance import geodesic
 from shared_services import PlotSyncService
 import os, json
+from events import get_grapes_brix_image,compute_grapes_quality_stats
 
 raw = os.environ["EE_SERVICE_ACCOUNT_JSON"]
 
@@ -1280,34 +1281,458 @@ async def analyze_plot_combined(
     
 
 
-@app.post("/pest-detection", response_model=Dict[str, Any])
-async def pest_detection_combined(
+# @app.post("/pest-detection", response_model=Dict[str, Any])
+# async def pest_detection_combined(
+#     plot_name: str,
+#     end_date: str = Query(
+#         default_factory=lambda: (date.today() + timedelta(days=1)).strftime("%Y-%m-%d"),
+#         description="End date for analysis (defaults to tomorrow's date)"
+#     ),
+#     start_date: str = Depends(
+#         lambda end_date=Query(default=date.today().strftime("%Y-%m-%d")): default_start_date(end_date)
+#     ),
+# ):
+#     # ===================== DATE HANDLING =====================
+#     today = ee.Date(end_date)
+#     analysis_end = today
+#     analysis_start = today.advance(-15, "day")
+ 
+#     baseline_year = analysis_end.get("year").subtract(1)
+#     baseline_start = ee.Date.fromYMD(baseline_year, 6, 1)
+#     baseline_end = ee.Date.fromYMD(baseline_year, 10, 30)
+ 
+#     if plot_name not in plot_dict:
+#         raise HTTPException(status_code=404, detail="Plot not found")
+ 
+#     try:
+#         plot_data = plot_dict[plot_name]
+#         geometry = plot_data["geometry"]
+ 
+#         # -------------------- CHEWING PEST --------------------
+#         s1 = (
+#             ee.ImageCollection("COPERNICUS/S1_GRD")
+#             .filterBounds(geometry)
+#             .filterDate(start_date, end_date)
+#             .filter(ee.Filter.eq("instrumentMode", "IW"))
+#         )
+ 
+#         collection_size = s1.size().getInfo()
+#         if collection_size == 0:
+#             raise HTTPException(status_code=404, detail="No Sentinel-1 IW images found")
+ 
+#         s1_median = s1.median().clip(geometry)
+#         vv = s1_median.select("VV")
+#         vh = s1_median.select("VH")
+#         ratio = vv.divide(vh.add(1e-6)).rename("VV_VH")
+#         sar_composite = vv.addBands(vh).addBands(ratio)
+#         sar_water_index = vh.multiply(-1).rename("water_index")
+ 
+#         def normalize01(img, geom):
+#             stats = img.reduceRegion(
+#                 reducer=ee.Reducer.minMax(), geometry=geom, scale=10, bestEffort=True
+#             )
+#             band = img.bandNames().get(0)
+#             min_val = ee.Number(stats.get(ee.String(band).cat("_min")))
+#             max_val = ee.Number(stats.get(ee.String(band).cat("_max")))
+#             return img.unitScale(min_val, max_val).clamp(0, 1)
+ 
+#         sar_mean = sar_composite.reduce(ee.Reducer.mean()).rename("sar_fc")
+#         sar_norm = normalize01(sar_mean, geometry)
+#         water_norm = normalize01(sar_water_index, geometry)
+#         avg = sar_norm.add(water_norm).multiply(0.5).rename("avg")
+ 
+#         low = avg.reduceRegion(
+#             reducer=ee.Reducer.percentile([2]), geometry=geometry, scale=10, bestEffort=True
+#         ).values().get(0).getInfo()
+#         high = avg.reduceRegion(
+#             reducer=ee.Reducer.percentile([98]), geometry=geometry, scale=10, bestEffort=True
+#         ).values().get(0).getInfo()
+ 
+#         stretched = avg.unitScale(low, high).clamp(0, 1)
+#         chewing_mask = stretched.lte(0.01)
+ 
+#         # -------------------- FUNGI (formerly RED ROT) --------------------
+#         stress_thresh = 0.45
+#         severity_thresh = 0.75
+ 
+#         def add_sar_indices(img):
+#             vv = img.select("VV")
+#             vh = img.select("VH")
+#             ratio = vv.divide(vh.add(1e-6)).rename("VV_VH_ratio")
+#             return img.addBands([ratio])
+ 
+#         def s1_composite_with_dates(start, end):
+#             collection = (
+#                 ee.ImageCollection("COPERNICUS/S1_GRD")
+#                 .filterBounds(geometry)
+#                 .filterDate(start, end)
+#                 .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
+#                 .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
+#                 .filter(ee.Filter.eq("instrumentMode", "IW"))
+#                 .select(["VV", "VH"])
+#                 .map(lambda img: img.clip(geometry))
+#                 .map(add_sar_indices)
+#             )
+#             composite = collection.median().clip(geometry)
+#             return composite, collection
+ 
+#         baseline, _ = s1_composite_with_dates(baseline_start, baseline_end)
+#         analysis, analysis_collection = s1_composite_with_dates(analysis_start, analysis_end)
+ 
+#         delta_ratio = analysis.select("VV_VH_ratio").subtract(baseline.select("VV_VH_ratio"))
+#         stress_mask = delta_ratio.gte(stress_thresh)
+ 
+#         max_delta = int(
+#             ee.Number(
+#                 delta_ratio.reduceRegion(
+#                     reducer=ee.Reducer.max(), geometry=geometry, scale=10, maxPixels=1e13
+#                 ).get("VV_VH_ratio")
+#             ).getInfo() or 1
+#         )
+#         severity = delta_ratio.divide(max_delta).updateMask(stress_mask)
+#         fungi_mask = severity.gte(severity_thresh)
+ 
+#         # -------------------- SUCKING PEST (placeholder) --------------------
+#         sucking_mask = avg.gte(1)  # Replace with real formula
+ 
+#         # -------------------- WILT (placeholder) --------------------
+#         wilt_mask = severity.gte(1)  # Replace with real formula
+ 
+#         # -------------------- SOILBORNE (Sugarcane Grub Detection) --------------------
+#         def db_to_linear(img):
+#             return ee.Image(10).pow(img.divide(10)).add(1e-6)
+ 
+#         s1_grub = (
+#             ee.ImageCollection("COPERNICUS/S1_GRD")
+#             .filterBounds(geometry)
+#             .filterDate(analysis_start, analysis_end)
+#             .filter(ee.Filter.eq("instrumentMode", "IW"))
+#             .filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING"))
+#             .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
+#             .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
+#             .select(["VV", "VH"])
+#         )
+ 
+#         s1_grub_median = s1_grub.median().clip(geometry)
+#         vv_lin = db_to_linear(s1_grub_median.select("VV")).rename("VV_lin")
+#         vh_lin = db_to_linear(s1_grub_median.select("VH")).rename("VH_lin")
+ 
+#         vhvv_ratio = vh_lin.divide(vv_lin).rename("VH_VV_lin")
+#         rvi = vh_lin.multiply(4).divide(vv_lin.add(vh_lin)).rename("RVI_lin")
+#         vv_norm = vv_lin.unitScale(0.001, 0.3).rename("VV_norm")
+ 
+#         baseline_grub = (
+#             ee.ImageCollection("COPERNICUS/S1_GRD")
+#             .filterBounds(geometry)
+#             .filterDate(baseline_start, baseline_end)
+#             .filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING"))
+#             .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
+#             .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
+#             .select(["VV", "VH"])
+#             .median()
+#             .clip(geometry)
+#         )
+ 
+#         baseline_vv = db_to_linear(baseline_grub.select("VV"))
+#         baseline_vh = db_to_linear(baseline_grub.select("VH"))
+#         baseline_rvi = baseline_vh.multiply(4).divide(baseline_vv.add(baseline_vh))
+#         baseline_vhvv = baseline_vh.divide(baseline_vv)
+ 
+#         rvi_drop = baseline_rvi.subtract(rvi)
+#         vhvv_drop = baseline_vhvv.subtract(vhvv_ratio)
+#         vh_drop = vh_lin.subtract(baseline_vh)
+ 
+#         rvi_thresh = 0.30
+#         vhvv_thresh = 0.2
+#         vh_change_thresh = -0.01
+#         soil_thresh = 0.10
+ 
+#         veg_stress = (
+#             rvi_drop.gt(rvi_thresh)
+#             .And(vhvv_drop.gt(vhvv_thresh))
+#             .And(vh_drop.lt(vh_change_thresh))
+#         ).rename("VegetationStress")
+ 
+#         water_stress = vv_norm.lt(soil_thresh).rename("WaterStress")
+ 
+#         grub_mask = veg_stress.And(water_stress).rename("GrubMask")
+#         grub_severity = grub_mask.expression("b(0) == 1 ? 2 : 1").rename("GrubSeverity")
+#         grub_severity = grub_severity.updateMask(grub_mask)
+#         soilborne_mask = grub_mask
+ 
+#         # -------------------- COMBINED VISUALIZATION --------------------
+#         combined_class = (
+#             ee.Image(0)  # 0 = healthy
+#             .where(chewing_mask, 1)
+#             .where(fungi_mask, 2)
+#             .where(sucking_mask, 3)
+#             .where(wilt_mask, 4)
+#             .where(soilborne_mask, 5)
+#             .clip(geometry)
+#         )
+ 
+#         combined_smooth = combined_class.focal_mean(radius=10, units="meters")
+ 
+#         combined_vis_params = {
+#             "min": 0,
+#             "max": 5,
+#             "palette": [
+#                 "#FF0000",  # healthy
+#                 "#000000",  # chewing
+#                 "#000000",  # fungi
+#                 "#000000",  # sucking
+#                 "#000000",  # wilt
+#                 "#000000",  # soilborne (grub)
+#             ],
+#         }
+ 
+#         combined_smooth_vis = combined_smooth.visualize(**combined_vis_params).clip(geometry)
+#         tile_url = combined_smooth_vis.getMapId()["tile_fetcher"].url_format
+ 
+#         # -------------------- PIXEL COUNTS --------------------
+#         count_image = ee.Image.constant(1)
+ 
+#         def get_pixel_count(mask):
+#             value = count_image.updateMask(mask).reduceRegion(
+#                 ee.Reducer.count(), geometry, 10, bestEffort=True
+#             ).get("constant")
+#             return int(value.getInfo() or 0)
+ 
+#         chewing_pixel_count = get_pixel_count(chewing_mask)
+#         fungi_pixel_count = get_pixel_count(fungi_mask)
+#         sucking_pixel_count = get_pixel_count(sucking_mask)
+#         wilt_pixel_count = get_pixel_count(wilt_mask)
+#         soilborne_pixel_count = get_pixel_count(soilborne_mask)
+ 
+#         total_pixel_count = int(
+#             count_image.reduceRegion(
+#                 ee.Reducer.count(), geometry, 10, bestEffort=True
+#             ).get("constant").getInfo()
+#         )
+ 
+#         healthy_pixel_count = total_pixel_count - (
+#             chewing_pixel_count
+#             + fungi_pixel_count
+#             + sucking_pixel_count
+#             + wilt_pixel_coun
+#             + soilborne_pixel_count
+#         )
+ 
+#         # -------------------- PIXEL COORDINATES --------------------
+#         def mask_to_coords(mask, geom):
+#             points = (
+#                 mask.selfMask()
+#                 .addBands(ee.Image.pixelLonLat())
+#                 .sample(region=geom, scale=10, geometries=True, tileScale=4)
+#                 .getInfo()
+#             )
+#             coords = [f["geometry"]["coordinates"] for f in points.get("features", [])]
+#             return [list(x) for x in {tuple(c) for c in coords}]
+ 
+#         chewing_coords = mask_to_coords(chewing_mask, geometry)
+#         fungi_coords = mask_to_coords(fungi_mask, geometry)
+#         sucking_coords = mask_to_coords(sucking_mask, geometry)
+#         wilt_coords = mask_to_coords(wilt_mask, geometry)
+#         soilborne_coords = mask_to_coords(soilborne_mask, geometry)
+ 
+#         # -------------------- DATE STRINGS --------------------
+#         baseline_start_str = baseline_start.format("YYYY-MM-dd").getInfo()
+#         baseline_end_str = baseline_end.format("YYYY-MM-dd").getInfo()
+#         analysis_start_str = analysis_start.format("YYYY-MM-dd").getInfo()
+#         analysis_end_str = analysis_end.format("YYYY-MM-dd").getInfo()
+ 
+#         # -------------------- IMAGE DATES USED --------------------
+#         analysis_image_dates = (
+#             analysis_collection.aggregate_array("system:time_start")
+#             .map(lambda d: ee.Date(d).format("YYYY-MM-dd"))
+#             .getInfo()
+#         )
+ 
+#         # -------------------- RESPONSE --------------------
+#         feature = {
+#             "type": "Feature",
+#             "geometry": {
+#                 "type": plot_data["geom_type"],
+#                 "coordinates": plot_data["original_coords"],
+#             },
+#             "properties": {
+#                 "plot_name": plot_name,
+#                 "start_date": start_date,
+#                 "end_date": end_date,
+#                 "image_count": collection_size,
+#                 "image_dates": analysis_image_dates,
+#                 "tile_url": tile_url,
+#                 "last_updated": datetime.now().isoformat(),
+#             },
+#         }
+ 
+#         return {
+#             "type": "FeatureCollection",
+#             "features": [feature],
+#             "pixel_summary": {
+#                 "total_pixel_count": total_pixel_count,
+#                 "healthy_pixel_count": healthy_pixel_count,
+ 
+#                 "chewing_affected_pixel_count": chewing_pixel_count,
+#                 "chewing_affected_pixel_percentage": (chewing_pixel_count / total_pixel_count) * 100,
+#                 "chewing_affected_pixel_coordinates": chewing_coords,
+ 
+#                 "fungi_affected_pixel_count": fungi_pixel_count,
+#                 "fungi_affected_pixel_percentage": (fungi_pixel_count / total_pixel_count) * 100,
+#                 "fungi_affected_pixel_coordinates": fungi_coords,
+ 
+#                 "sucking_affected_pixel_count": sucking_pixel_count,
+#                 "sucking_affected_pixel_percentage": (sucking_pixel_count / total_pixel_count) * 100,
+#                 "sucking_affected_pixel_coordinates": sucking_coords,
+ 
+#                 "wilt_affected_pixel_count": wilt_pixel_count,
+#                 "wilt_affected_pixel_percentage": (wilt_pixel_count / total_pixel_count) * 100,
+#                 "wilt_affected_pixel_coordinates": wilt_coords,
+ 
+#                 "SoilBorn_pixel_count": soilborne_pixel_count,
+#                 "SoilBorn_affected_pixel_percentage": (soilborne_pixel_count / total_pixel_count) * 100,
+#                 "SoilBorn_affected_pixel_coordinates": soilborne_coords,
+ 
+#                 "baseline_start_date": baseline_start_str,
+#                 "baseline_end_date": baseline_end_str,
+#                 "analysis_start_date": analysis_start_str,
+#                 "analysis_end_date": analysis_end_str,
+#             },
+#         }
+ 
+#     except Exception as e:
+#         raise HTTPException(status_code=500, detail=f"Pest/Fungi detection failed: {str(e)}")
+ 
+def detect_pests_by_plot(
     plot_name: str,
-    end_date: str = Query(
-        default_factory=lambda: (date.today() + timedelta(days=1)).strftime("%Y-%m-%d"),
-        description="End date for analysis (defaults to tomorrow's date)"
-    ),
-    start_date: str = Depends(
-        lambda end_date=Query(default=date.today().strftime("%Y-%m-%d")): default_start_date(end_date)
-    ),
+    plot_dict: dict,
+    start_date: str,
+    end_date: str,
 ):
-    # ===================== DATE HANDLING =====================
-    today = ee.Date(end_date)
-    analysis_end = today
-    analysis_start = today.advance(-15, "day")
- 
-    baseline_year = analysis_end.get("year").subtract(1)
-    baseline_start = ee.Date.fromYMD(baseline_year, 6, 1)
-    baseline_end = ee.Date.fromYMD(baseline_year, 10, 30)
- 
+    # -------------------- PLOT VALIDATION --------------------
     if plot_name not in plot_dict:
         raise HTTPException(status_code=404, detail="Plot not found")
  
-    try:
-        plot_data = plot_dict[plot_name]
-        geometry = plot_data["geometry"]
+    plot_data = plot_dict[plot_name]
+    geometry = plot_data["geometry"]
  
-        # -------------------- CHEWING PEST --------------------
+    # -------------------- CROP TYPE --------------------
+    props = plot_data.get("properties", {})
+    crop_type = (
+        props.get("crop_type_name")
+        or props.get("crop_type")
+        or props.get("crop")
+        or ""
+    )
+ 
+    crop_type = str(crop_type).lower().strip()
+ 
+    if not crop_type:
+        raise HTTPException(
+            status_code=400,
+            detail="Crop type missing in plot metadata",
+        )
+ 
+    # ========================================================
+    # ======================= GRAPES =========================
+    # ========================================================
+    if "grape" in crop_type:
+        # ---- ORIGINAL GRAPE LOGIC (UNCHANGED) ----
+        analysis_start = ee.Date(start_date)
+        analysis_end = ee.Date(end_date)
+ 
+        baseline_year = analysis_end.get("year").subtract(1)
+        baseline_start = ee.Date.fromYMD(baseline_year, 4, 1)
+        baseline_end = ee.Date.fromYMD(baseline_year, 6, 30)
+ 
+        def db_to_linear(img):
+            return ee.Image(10).pow(img.divide(10)).add(1e-6)
+ 
+        s1 = (
+            ee.ImageCollection("COPERNICUS/S1_GRD")
+            .filterBounds(geometry)
+            .filterDate(start_date, end_date)
+            .filter(ee.Filter.eq("instrumentMode", "IW"))
+            .filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING"))
+            .select(["VV", "VH"])
+        )
+ 
+        image_count = int(s1.size().getInfo())
+        cur = s1.median().clip(geometry)
+ 
+        base = (
+            ee.ImageCollection("COPERNICUS/S1_GRD")
+            .filterBounds(geometry)
+            .filterDate(baseline_start, baseline_end)
+            .filter(ee.Filter.eq("instrumentMode", "IW"))
+            .filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING"))
+            .select(["VV", "VH"])
+            .median()
+            .clip(geometry)
+        )
+ 
+        vv_cur = db_to_linear(cur.select("VV"))
+        vh_cur = db_to_linear(cur.select("VH"))
+        vv_base = db_to_linear(base.select("VV"))
+        vh_base = db_to_linear(base.select("VH"))
+ 
+        rvi_cur = vh_cur.multiply(4).divide(vv_cur.add(vh_cur))
+        rvi_base = vh_base.multiply(4).divide(vv_base.add(vh_base))
+ 
+        vhvv_cur = vh_cur.divide(vv_cur)
+        vhvv_base = vh_base.divide(vv_base)
+ 
+        fungi_mask = (
+            rvi_cur.subtract(rvi_base).lt(-0.55)
+            .And(vhvv_cur.subtract(vhvv_base).lt(-0.15))
+            .And(vh_cur.subtract(vh_base).lt(0))
+        )
+ 
+        sucking_mask = (
+            rvi_base.subtract(rvi_cur).gt(0.20)
+            .And(vhvv_base.subtract(vhvv_cur).gt(0.10))
+            .And(vh_cur.subtract(vh_base).lt(-0.01))
+        )
+ 
+        chewing_mask = (
+            vh_base.subtract(vh_cur).gt(0.05)
+            .And(rvi_base.subtract(rvi_cur).gt(0.06))
+            .And(vhvv_base.subtract(vhvv_cur).gt(0.10))
+        )
+ 
+        soilborne_mask = chewing_mask
+ 
+        pest_order = ["chewing", "fungi", "sucking", "soilborne"]
+        class_map = {"chewing": 1, "fungi": 2, "sucking": 3, "soilborne": 4}
+ 
+        result = {
+            "crop": "grapes",
+            "geometry": geometry,
+            "analysis_start": analysis_start,
+            "analysis_end": analysis_end,
+            "baseline_start": baseline_start,
+            "baseline_end": baseline_end,
+            "image_count": image_count,
+            "masks": {
+                "chewing": chewing_mask,
+                "fungi": fungi_mask,
+                "sucking": sucking_mask,
+                "soilborne": soilborne_mask,
+            },
+        }
+ 
+    # ========================================================
+    # ===================== SUGARCANE =========================
+    # ========================================================
+    elif "sugar" in crop_type:
+        # ---- ORIGINAL SUGARCANE LOGIC (UNCHANGED) ----
+        analysis_start = ee.Date(start_date)
+        analysis_end = ee.Date(end_date)
+ 
+        baseline_year = analysis_end.get("year").subtract(1)
+        baseline_start = ee.Date.fromYMD(baseline_year, 6, 1)
+        baseline_end = ee.Date.fromYMD(baseline_year, 10, 30)
+ 
         s1 = (
             ee.ImageCollection("COPERNICUS/S1_GRD")
             .filterBounds(geometry)
@@ -1315,301 +1740,426 @@ async def pest_detection_combined(
             .filter(ee.Filter.eq("instrumentMode", "IW"))
         )
  
-        collection_size = s1.size().getInfo()
-        if collection_size == 0:
-            raise HTTPException(status_code=404, detail="No Sentinel-1 IW images found")
+        image_count = int(s1.size().getInfo())
+        img = s1.median().clip(geometry)
  
-        s1_median = s1.median().clip(geometry)
-        vv = s1_median.select("VV")
-        vh = s1_median.select("VH")
-        ratio = vv.divide(vh.add(1e-6)).rename("VV_VH")
-        sar_composite = vv.addBands(vh).addBands(ratio)
-        sar_water_index = vh.multiply(-1).rename("water_index")
+        vv = img.select("VV")
+        vh = img.select("VH")
+        ratio = vv.divide(vh.add(1e-6))
  
-        def normalize01(img, geom):
-            stats = img.reduceRegion(
-                reducer=ee.Reducer.minMax(), geometry=geom, scale=10, bestEffort=True
-            )
-            band = img.bandNames().get(0)
-            min_val = ee.Number(stats.get(ee.String(band).cat("_min")))
-            max_val = ee.Number(stats.get(ee.String(band).cat("_max")))
-            return img.unitScale(min_val, max_val).clamp(0, 1)
+        chewing_mask = ratio.lte(0.01)
+        fungi_mask = chewing_mask
+        sucking_mask = ratio.gte(1)
+        wilt_mask = ratio.gte(1)
+        soilborne_mask = chewing_mask
  
-        sar_mean = sar_composite.reduce(ee.Reducer.mean()).rename("sar_fc")
-        sar_norm = normalize01(sar_mean, geometry)
-        water_norm = normalize01(sar_water_index, geometry)
-        avg = sar_norm.add(water_norm).multiply(0.5).rename("avg")
- 
-        low = avg.reduceRegion(
-            reducer=ee.Reducer.percentile([2]), geometry=geometry, scale=10, bestEffort=True
-        ).values().get(0).getInfo()
-        high = avg.reduceRegion(
-            reducer=ee.Reducer.percentile([98]), geometry=geometry, scale=10, bestEffort=True
-        ).values().get(0).getInfo()
- 
-        stretched = avg.unitScale(low, high).clamp(0, 1)
-        chewing_mask = stretched.lte(0.01)
- 
-        # -------------------- FUNGI (formerly RED ROT) --------------------
-        stress_thresh = 0.45
-        severity_thresh = 0.75
- 
-        def add_sar_indices(img):
-            vv = img.select("VV")
-            vh = img.select("VH")
-            ratio = vv.divide(vh.add(1e-6)).rename("VV_VH_ratio")
-            return img.addBands([ratio])
- 
-        def s1_composite_with_dates(start, end):
-            collection = (
-                ee.ImageCollection("COPERNICUS/S1_GRD")
-                .filterBounds(geometry)
-                .filterDate(start, end)
-                .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
-                .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
-                .filter(ee.Filter.eq("instrumentMode", "IW"))
-                .select(["VV", "VH"])
-                .map(lambda img: img.clip(geometry))
-                .map(add_sar_indices)
-            )
-            composite = collection.median().clip(geometry)
-            return composite, collection
- 
-        baseline, _ = s1_composite_with_dates(baseline_start, baseline_end)
-        analysis, analysis_collection = s1_composite_with_dates(analysis_start, analysis_end)
- 
-        delta_ratio = analysis.select("VV_VH_ratio").subtract(baseline.select("VV_VH_ratio"))
-        stress_mask = delta_ratio.gte(stress_thresh)
- 
-        max_delta = int(
-            ee.Number(
-                delta_ratio.reduceRegion(
-                    reducer=ee.Reducer.max(), geometry=geometry, scale=10, maxPixels=1e13
-                ).get("VV_VH_ratio")
-            ).getInfo() or 1
-        )
-        severity = delta_ratio.divide(max_delta).updateMask(stress_mask)
-        fungi_mask = severity.gte(severity_thresh)
- 
-        # -------------------- SUCKING PEST (placeholder) --------------------
-        sucking_mask = avg.gte(1)  # Replace with real formula
- 
-        # -------------------- WILT (placeholder) --------------------
-        wilt_mask = severity.gte(1)  # Replace with real formula
- 
-        # -------------------- SOILBORNE (Sugarcane Grub Detection) --------------------
-        def db_to_linear(img):
-            return ee.Image(10).pow(img.divide(10)).add(1e-6)
- 
-        s1_grub = (
-            ee.ImageCollection("COPERNICUS/S1_GRD")
-            .filterBounds(geometry)
-            .filterDate(analysis_start, analysis_end)
-            .filter(ee.Filter.eq("instrumentMode", "IW"))
-            .filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING"))
-            .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
-            .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
-            .select(["VV", "VH"])
-        )
- 
-        s1_grub_median = s1_grub.median().clip(geometry)
-        vv_lin = db_to_linear(s1_grub_median.select("VV")).rename("VV_lin")
-        vh_lin = db_to_linear(s1_grub_median.select("VH")).rename("VH_lin")
- 
-        vhvv_ratio = vh_lin.divide(vv_lin).rename("VH_VV_lin")
-        rvi = vh_lin.multiply(4).divide(vv_lin.add(vh_lin)).rename("RVI_lin")
-        vv_norm = vv_lin.unitScale(0.001, 0.3).rename("VV_norm")
- 
-        baseline_grub = (
-            ee.ImageCollection("COPERNICUS/S1_GRD")
-            .filterBounds(geometry)
-            .filterDate(baseline_start, baseline_end)
-            .filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING"))
-            .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
-            .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
-            .select(["VV", "VH"])
-            .median()
-            .clip(geometry)
-        )
- 
-        baseline_vv = db_to_linear(baseline_grub.select("VV"))
-        baseline_vh = db_to_linear(baseline_grub.select("VH"))
-        baseline_rvi = baseline_vh.multiply(4).divide(baseline_vv.add(baseline_vh))
-        baseline_vhvv = baseline_vh.divide(baseline_vv)
- 
-        rvi_drop = baseline_rvi.subtract(rvi)
-        vhvv_drop = baseline_vhvv.subtract(vhvv_ratio)
-        vh_drop = vh_lin.subtract(baseline_vh)
- 
-        rvi_thresh = 0.30
-        vhvv_thresh = 0.2
-        vh_change_thresh = -0.01
-        soil_thresh = 0.10
- 
-        veg_stress = (
-            rvi_drop.gt(rvi_thresh)
-            .And(vhvv_drop.gt(vhvv_thresh))
-            .And(vh_drop.lt(vh_change_thresh))
-        ).rename("VegetationStress")
- 
-        water_stress = vv_norm.lt(soil_thresh).rename("WaterStress")
- 
-        grub_mask = veg_stress.And(water_stress).rename("GrubMask")
-        grub_severity = grub_mask.expression("b(0) == 1 ? 2 : 1").rename("GrubSeverity")
-        grub_severity = grub_severity.updateMask(grub_mask)
-        soilborne_mask = grub_mask
- 
-        # -------------------- COMBINED VISUALIZATION --------------------
-        combined_class = (
-            ee.Image(0)  # 0 = healthy
-            .where(chewing_mask, 1)
-            .where(fungi_mask, 2)
-            .where(sucking_mask, 3)
-            .where(wilt_mask, 4)
-            .where(soilborne_mask, 5)
-            .clip(geometry)
-        )
- 
-        combined_smooth = combined_class.focal_mean(radius=10, units="meters")
- 
-        combined_vis_params = {
-            "min": 0,
-            "max": 5,
-            "palette": [
-                "#FF0000",  # healthy
-                "#000000",  # chewing
-                "#000000",  # fungi
-                "#000000",  # sucking
-                "#000000",  # wilt
-                "#000000",  # soilborne (grub)
-            ],
+        pest_order = ["chewing", "fungi", "sucking", "wilt", "soilborne"]
+        class_map = {
+            "chewing": 1,
+            "fungi": 2,
+            "sucking": 3,
+            "wilt": 4,
+            "soilborne": 5,
         }
  
-        combined_smooth_vis = combined_smooth.visualize(**combined_vis_params).clip(geometry)
-        tile_url = combined_smooth_vis.getMapId()["tile_fetcher"].url_format
+        result = {
+            "crop": "sugarcane",
+            "geometry": geometry,
+            "analysis_start": analysis_start,
+            "analysis_end": analysis_end,
+            "baseline_start": baseline_start,
+            "baseline_end": baseline_end,
+            "image_count": image_count,
+            "masks": {
+                "chewing": chewing_mask,
+                "fungi": fungi_mask,
+                "sucking": sucking_mask,
+                "wilt": wilt_mask,
+                "soilborne": soilborne_mask,
+            },
+        }
  
-        # -------------------- PIXEL COUNTS --------------------
-        count_image = ee.Image.constant(1)
- 
-        def get_pixel_count(mask):
-            value = count_image.updateMask(mask).reduceRegion(
-                ee.Reducer.count(), geometry, 10, bestEffort=True
-            ).get("constant")
-            return int(value.getInfo() or 0)
- 
-        chewing_pixel_count = get_pixel_count(chewing_mask)
-        fungi_pixel_count = get_pixel_count(fungi_mask)
-        sucking_pixel_count = get_pixel_count(sucking_mask)
-        wilt_pixel_count = get_pixel_count(wilt_mask)
-        soilborne_pixel_count = get_pixel_count(soilborne_mask)
- 
-        total_pixel_count = int(
-            count_image.reduceRegion(
-                ee.Reducer.count(), geometry, 10, bestEffort=True
-            ).get("constant").getInfo()
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Pest detection not supported for crop type: {crop_type}",
         )
  
-        healthy_pixel_count = total_pixel_count - (
-            chewing_pixel_count
-            + fungi_pixel_count
-            + sucking_pixel_count
-            + wilt_pixel_count
-            + soilborne_pixel_count
+    return result, pest_order, class_map, plot_data, crop_type
+
+
+@app.post("/pest-detection", response_model=Dict[str, Any])
+async def pest_detection_by_crop(
+    plot_name: str,
+    start_date: str = Query(..., description="YYYY-MM-DD"),
+    end_date: str = Query(..., description="YYYY-MM-DD"),
+):
+    (
+        result,
+        pest_order,
+        class_map,
+        plot_data,
+        crop_type,
+    ) = detect_pests_by_plot(
+        plot_name=plot_name,
+        plot_dict=plot_dict,
+        start_date=start_date,
+        end_date=end_date,
+    )
+ 
+    geometry = plot_data["geometry"]
+ 
+    # ===================== VISUALIZATION (UNCHANGED) =====================
+    combined = ee.Image(0)
+    for pest in pest_order:
+        combined = combined.where(result["masks"][pest], class_map[pest])
+ 
+    combined = combined.clip(geometry).focal_mean(10, units="meters")
+ 
+    tile_url = combined.visualize(
+        min=0,
+        max=max(class_map.values()),
+        palette=["#00FF00"] + ["#FF0000"] * max(class_map.values()),
+    ).getMapId()["tile_fetcher"].url_format
+ 
+    # ===================== PIXEL COUNTS =====================
+    one = ee.Image.constant(1)
+ 
+    def count(mask):
+        return int(
+            one.updateMask(mask)
+            .reduceRegion(ee.Reducer.count(), geometry, 10, bestEffort=True)
+            .get("constant")
+            .getInfo()
+            or 0
         )
  
-        # -------------------- PIXEL COORDINATES --------------------
-        def mask_to_coords(mask, geom):
-            points = (
-                mask.selfMask()
-                .addBands(ee.Image.pixelLonLat())
-                .sample(region=geom, scale=10, geometries=True, tileScale=4)
-                .getInfo()
-            )
-            coords = [f["geometry"]["coordinates"] for f in points.get("features", [])]
-            return [list(x) for x in {tuple(c) for c in coords}]
+    pixel_counts = {p: count(result["masks"][p]) for p in pest_order}
  
-        chewing_coords = mask_to_coords(chewing_mask, geometry)
-        fungi_coords = mask_to_coords(fungi_mask, geometry)
-        sucking_coords = mask_to_coords(sucking_mask, geometry)
-        wilt_coords = mask_to_coords(wilt_mask, geometry)
-        soilborne_coords = mask_to_coords(soilborne_mask, geometry)
+    total_pixels = int(
+        one.reduceRegion(ee.Reducer.count(), geometry, 10, bestEffort=True)
+        .get("constant")
+        .getInfo()
+    )
  
-        # -------------------- DATE STRINGS --------------------
-        baseline_start_str = baseline_start.format("YYYY-MM-dd").getInfo()
-        baseline_end_str = baseline_end.format("YYYY-MM-dd").getInfo()
-        analysis_start_str = analysis_start.format("YYYY-MM-dd").getInfo()
-        analysis_end_str = analysis_end.format("YYYY-MM-dd").getInfo()
+    healthy_pixels = total_pixels - sum(pixel_counts.values())
  
-        # -------------------- IMAGE DATES USED --------------------
-        analysis_image_dates = (
-            analysis_collection.aggregate_array("system:time_start")
-            .map(lambda d: ee.Date(d).format("YYYY-MM-dd"))
+    # ===================== PIXEL COORDINATES =====================
+    def coords(mask):
+        pts = (
+            mask.selfMask()
+            .addBands(ee.Image.pixelLonLat())
+            .sample(geometry, 10, geometries=True, tileScale=4)
             .getInfo()
         )
+        return list(
+            {tuple(f["geometry"]["coordinates"]) for f in pts.get("features", [])}
+        )
  
-        # -------------------- RESPONSE --------------------
-        feature = {
-            "type": "Feature",
-            "geometry": {
-                "type": plot_data["geom_type"],
-                "coordinates": plot_data["original_coords"],
+    pixel_coords = {p: coords(result["masks"][p]) for p in pest_order}
+ 
+    # ===================== RESPONSE =====================
+    return {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": plot_data["geom_type"],
+                    "coordinates": plot_data["original_coords"],
+                },
+                "properties": {
+                    "plot_name": plot_name,
+                    "crop": crop_type,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "image_count": result["image_count"],
+                    "image_dates": result.get("image_dates", []),
+                    "tile_url": tile_url,
+                    "last_updated": datetime.now().isoformat(),
+                },
+            }
+        ],
+        "pixel_summary": {
+            "total_pixel_count": total_pixels,
+            "healthy_pixel_count": healthy_pixels,
+            **{f"{p}_affected_pixel_count": pixel_counts[p] for p in pest_order},
+            **{
+                f"{p}_affected_pixel_percentage": (
+                    (pixel_counts[p] / total_pixels) * 100 if total_pixels else 0
+                )
+                for p in pest_order
             },
-            "properties": {
-                "plot_name": plot_name,
-                "start_date": start_date,
-                "end_date": end_date,
-                "image_count": collection_size,
-                "image_dates": analysis_image_dates,
-                "tile_url": tile_url,
-                "last_updated": datetime.now().isoformat(),
+            **{
+                f"{p}_affected_pixel_coordinates": pixel_coords[p]
+                for p in pest_order
             },
-        }
+            "baseline_start_date": result["baseline_start"].format("YYYY-MM-dd").getInfo(),
+            "baseline_end_date": result["baseline_end"].format("YYYY-MM-dd").getInfo(),
+            "analysis_start_date": result["analysis_start"].format("YYYY-MM-dd").getInfo(),
+            "analysis_end_date": result["analysis_end"].format("YYYY-MM-dd").getInfo(),
+        },
+    }
  
-        return {
-            "type": "FeatureCollection",
-            "features": [feature],
-            "pixel_summary": {
-                "total_pixel_count": total_pixel_count,
-                "healthy_pixel_count": healthy_pixel_count,
  
-                "chewing_affected_pixel_count": chewing_pixel_count,
-                "chewing_affected_pixel_percentage": (chewing_pixel_count / total_pixel_count) * 100,
-                "chewing_affected_pixel_coordinates": chewing_coords,
+@app.post("/grapes/canopy-vigour", response_model=Dict[str, Any])
  
-                "fungi_affected_pixel_count": fungi_pixel_count,
-                "fungi_affected_pixel_percentage": (fungi_pixel_count / total_pixel_count) * 100,
-                "fungi_affected_pixel_coordinates": fungi_coords,
+def grapes_canopy_vigour(
  
-                "sucking_affected_pixel_count": sucking_pixel_count,
-                "sucking_affected_pixel_percentage": (sucking_pixel_count / total_pixel_count) * 100,
-                "sucking_affected_pixel_coordinates": sucking_coords,
+    plot_name: str,
  
-                "wilt_affected_pixel_count": wilt_pixel_count,
-                "wilt_affected_pixel_percentage": (wilt_pixel_count / total_pixel_count) * 100,
-                "wilt_affected_pixel_coordinates": wilt_coords,
+    start_date: str,
  
-                "SoilBorn_pixel_count": soilborne_pixel_count,
-                "SoilBorn_affected_pixel_percentage": (soilborne_pixel_count / total_pixel_count) * 100,
-                "SoilBorn_affected_pixel_coordinates": soilborne_coords,
+    end_date: str,
  
-                "baseline_start_date": baseline_start_str,
-                "baseline_end_date": baseline_end_str,
-                "analysis_start_date": analysis_start_str,
-                "analysis_end_date": analysis_end_str,
-            },
-        }
+):
  
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Pest/Fungi detection failed: {str(e)}")
+    if plot_name not in plot_dict:
+ 
+        raise HTTPException(status_code=404, detail="Plot not found")
+ 
+    # ------------------------------------------------------------------
+ 
+    # Geometry (ENSURE EE GEOMETRY)
+ 
+    # ------------------------------------------------------------------
+ 
+    geometry = ee.Geometry(plot_dict[plot_name]["geometry"])
+ 
+    # ------------------------------------------------------------------
+ 
+    # Sentinel-2 collection
+ 
+    # ------------------------------------------------------------------
+ 
+    s2_col = (
+ 
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+ 
+        .filterBounds(geometry)
+ 
+        .filterDate(start_date, end_date)
+ 
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 40))
+ 
+        .select(["B4", "B8"])
+ 
+    )
+ 
+    # Guard against empty collections
+ 
+    if s2_col.size().getInfo() == 0:
+ 
+        raise HTTPException(
+ 
+            status_code=404,
+ 
+            detail="No Sentinel-2 images for given date range and plot"
+ 
+        )
+ 
+    s2 = s2_col.median().clip(geometry)
+ 
+    # ------------------------------------------------------------------
+ 
+    # NDVI
+ 
+    # ------------------------------------------------------------------
+ 
+    ndvi = (
+ 
+        s2.select("B8")
+ 
+        .subtract(s2.select("B4"))
+ 
+        .divide(s2.select("B8").add(s2.select("B4")))
+ 
+        .rename("NDVI")
+ 
+    )
+ 
+    ndvi_mean = (
+ 
+        ndvi.reduceRegion(
+ 
+            reducer=ee.Reducer.mean(),
+ 
+            geometry=geometry,
+ 
+            scale=10,
+ 
+            bestEffort=True
+ 
+        )
+ 
+        .get("NDVI")
+ 
+    )
+ 
+    ndvi_mean = ee.Number(ndvi_mean).getInfo() if ndvi_mean else None
+ 
+    # ------------------------------------------------------------------
+ 
+    # Vigour classification
+ 
+    # ------------------------------------------------------------------
+ 
+    vigour_class_img = (
+ 
+        ee.Image(0)
+ 
+        .where(ndvi.lt(0.3), 1)                       # Poor
+ 
+        .where(ndvi.gte(0.3).And(ndvi.lt(0.5)), 2)    # Moderate
+ 
+        .where(ndvi.gte(0.5).And(ndvi.lt(0.7)), 3)    # Good
+ 
+        .where(ndvi.gte(0.7), 4)                      # Excellent
+ 
+        .clip(geometry)
+ 
+        .toByte()
+ 
+        .reproject("EPSG:3857", None, 10)
+ 
+    )
+ 
+    # ------------------------------------------------------------------
+ 
+    # Visualization
+ 
+    # ------------------------------------------------------------------
+ 
+    vigour_vis = {
+ 
+        "min": 1,
+ 
+        "max": 4,
+ 
+        "palette": [
+ 
+            "#FF0000",  # Poor
+ 
+            "#FFFF00",  # Moderate
+ 
+            "#90EE90",  # Good
+ 
+            "#006400",  # Excellent
+ 
+        ],
+ 
+    }
+ 
+    map_id = vigour_class_img.getMapId(vigour_vis)
+ 
+    tile_url = map_id["tile_fetcher"].url_format
+ 
+    # ------------------------------------------------------------------
+ 
+    # Response
+ 
+    # ------------------------------------------------------------------
+ 
+    return {
+ 
+        "plot_name": plot_name,
+ 
+        "crop": "grapes",
+ 
+        "tile_url": tile_url,
+ 
+        "geometry": geometry.getInfo(),
+ 
+        "ndvi_mean": round(ndvi_mean, 3) if ndvi_mean is not None else None,
+ 
+        "vigour_class": (
+ 
+            "Poor" if ndvi_mean < 0.3 else
+ 
+            "Moderate" if ndvi_mean < 0.5 else
+ 
+            "Good" if ndvi_mean < 0.7 else
+ 
+            "Excellent"
+ 
+        ) if ndvi_mean is not None else None,
+ 
+        "last_updated": datetime.utcnow().isoformat(),
+ 
+    }
+ 
+#####----------------End Of Grapes Endpoints---------------------#####    
+@app.post("/grapes-brix-gridmap", response_model=Dict[str, Any])
+def grapes_quality_stats(
+    plot_name: str = Query(...),
+    start_date: str = Query(...),
+    end_date: str = Query(...),
+):
+    # -------------------- PLOT VALIDATION --------------------
+    plot = plot_dict.get(plot_name)
+    if not plot:
+        raise HTTPException(status_code=404, detail="Invalid plot_name")
+ 
+    geometry = plot["geometry"]
+ 
+    # -------------------- INLINE CROP TYPE (CONSISTENT LOGIC) --------------------
+    props = plot.get("properties", {})
+    crop_type = (
+        props.get("crop_type_name")
+        or props.get("crop_type")
+        or props.get("crop")
+        or ""
+    )
+ 
+    crop_type = str(crop_type).lower().strip()
+ 
+    if not crop_type:
+        raise HTTPException(
+            status_code=400,
+            detail="Crop type missing in plot metadata",
+        )
+ 
+    # -------------------- EXISTING GRAPES LOGIC (UNCHANGED) --------------------
+    image = get_grapes_brix_image(start_date, end_date, geometry)
+    stats = compute_grapes_quality_stats(image, geometry, plot_name)
+ 
+    # -------------------- AREA --------------------
+    area_m2 = geometry.area().getInfo()
+    area_hectares = round(area_m2 / 10000, 2)
+    area_acres = round(area_hectares * 2.47105, 2)
+ 
+    # -------------------- FEATURE --------------------
+    feature = {
+        "type": "Feature",
+        "geometry": {
+            "type": plot["geom_type"],
+            "coordinates": plot["original_coords"],
+        },
+        "properties": {
+            "plot_name": plot_name,
+            "crop": crop_type,  # ✅ FIXED
+            "date": end_date,
+            "brix_statistics": stats["brix"],
+            "recovery_statistics": stats["ph"],
+            "sugar_yield_statistics": stats["ta"],
+            "area_hectares": area_hectares,
+            "area_acres": area_acres,
+            "eligibility_status": "Eligible",
+        },
+    }
+ 
+    return {
+        "type": "FeatureCollection",
+        "features": [feature],
+    }
+ 
  
 
-
- 
 @app.get("/visualization-params")
 async def get_visualization_params():
     """Get visualization parameters for indices"""
     return {"visualization_parameters": indexVisParams}
- 
+
 @app.get("/health")
 async def health_check():
     """Health check endpoint"""

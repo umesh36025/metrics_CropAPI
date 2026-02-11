@@ -17,7 +17,6 @@ from geopy.distance import geodesic
 import matplotlib.colors as mcolors
 import numpy as np
 from shared_services import PlotSyncService
-from Admin import calculate_area_hectares
 from datetime import date 
 import os, json
 
@@ -78,6 +77,78 @@ def find_plot_by_name(plot_name: str) -> Optional[Dict]:
     print(f"Plot '{plot_name}' not found. Available plots: {list(plot_dict.keys())}")
     return None
 
+def get_grapes_brix_image(start_date: str, end_date: str, geometry):
+    s2 = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(geometry)
+        .filterDate(start_date, end_date)
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 75))
+        .select(["B3", "B4", "B6", "B8", "B11"])
+        .median()
+        .clip(geometry)
+    )
+ 
+    green = s2.select("B3")
+    red = s2.select("B4")
+    b6 = s2.select("B6")
+    b8 = s2.select("B8")
+ 
+    gndvi = b8.subtract(green).divide(b8.add(green))
+ 
+    brix = (
+        red.multiply(0.0122621)
+        .subtract(b6.multiply(0.00706689))
+        .add(gndvi.multiply(21.5251))
+        .add(37.784)
+        .divide(2.0)
+        .rename("Brix")
+    )
+ 
+    ph = brix.multiply(0.0697961).add(1.665897).rename("pH")
+    ta = brix.multiply(-1.0461971).add(28.710605).rename("TA")
+ 
+    return brix.addBands(ph).addBands(ta)
+ 
+def compute_grapes_quality_stats(image, geometry, plot_id: str):
+    fc = ee.FeatureCollection([ee.Feature(geometry, {"plot": plot_id})])
+ 
+    reducer = (
+        ee.Reducer.mean()
+        .combine(ee.Reducer.min(), "", True)
+        .combine(ee.Reducer.max(), "", True)
+        .combine(ee.Reducer.median(), "", True)
+        .combine(ee.Reducer.stdDev(), "", True)
+    )
+ 
+    stats = image.reduceRegions(fc, reducer, 10).getInfo()
+    props = stats["features"][0]["properties"]
+ 
+    def safe(v):
+        return round(v, 2) if v is not None else 0
+ 
+    return {
+        "brix": {
+            "mean": safe(props.get("Brix_mean")),
+            "min": safe(props.get("Brix_min")),
+            "max": safe(props.get("Brix_max")),
+            "median": safe(props.get("Brix_median")),
+            "stdDev": safe(props.get("Brix_stdDev")),
+        },
+        "ph": {
+            "mean": safe(props.get("pH_mean")),
+            "min": safe(props.get("pH_min")),
+            "max": safe(props.get("pH_max")),
+            "median": safe(props.get("pH_median")),
+            "stdDev": safe(props.get("pH_stdDev")),
+        },
+        "ta": {
+            "mean": safe(props.get("TA_mean")),
+            "min": safe(props.get("TA_min")),
+            "max": safe(props.get("TA_max")),
+            "median": safe(props.get("TA_median")),
+            "stdDev": safe(props.get("TA_stdDev")),
+        },
+    }
 def get_plot_feature_collection():
     features = []
     for plot_name, plot in plot_dict.items():
@@ -1182,7 +1253,66 @@ async def get_plots_debug():
 # Brix/Recovery/Sugar Yield Endpoints
 # -------------------------------
 
-
+@app.post("/grapes/yield-estimation")
+def grapes_yield_estimation(
+    plot_name: str,
+    start_date: str,
+):
+    if plot_name not in plot_dict:
+        raise HTTPException(status_code=404, detail="Plot not found")
+ 
+    geometry = plot_dict[plot_name]["geometry"]
+ 
+    # ✅ End date = today (runtime)
+    end_date = datetime.now().strftime("%Y-%m-%d")
+ 
+    s2 = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(geometry)
+        .filterDate(start_date, end_date)
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 20))
+        .select(["B4", "B8"])
+        .median()
+        .clip(geometry)
+    )
+ 
+    ndvi = (
+        s2.select("B8")
+        .subtract(s2.select("B4"))
+        .divide(s2.select("B8").add(s2.select("B4")))
+        .rename("NDVI")
+    )
+ 
+    ndvi_mean = ee.Number(
+        ndvi.reduceRegion(
+            ee.Reducer.mean(),
+            geometry,
+            10,
+            bestEffort=True,
+        ).get("NDVI")
+    ).getInfo()
+ 
+    expected_yield = ndvi_mean * 12 if ndvi_mean is not None else None
+ 
+    total_biomass = None
+    underground_biomass = None
+ 
+    if expected_yield is not None:
+        total_biomass = expected_yield * 1.27
+        underground_biomass = total_biomass * 0.12
+ 
+    return {
+        "plot_name": plot_name,
+        "start_date": start_date,
+        "end_date": end_date,  # 👈 today
+        "expected_yield_ton_per_ha": round(expected_yield, 2)
+        if expected_yield else None,
+        "total_biomass_tons": round(total_biomass, 2)
+        if total_biomass else None,
+        "underground_biomass_tons": round(underground_biomass, 2)
+        if underground_biomass else None,
+        "last_updated": datetime.now().isoformat(),
+    }
 
 @app.post("/analyze", response_model=GeoJSONResponse)
 async def analyze_brix_recovery_sugar_yield(
