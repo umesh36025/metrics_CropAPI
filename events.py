@@ -1,6 +1,4 @@
-  # Includes Brix/Recovery analysis, vegetation indices, biomass, stress events, and irrigation detection
-# Comprehensive Agriculture Analysis API - Merged Version
- 
+
 from fastapi import FastAPI, HTTPException, Query
 import pandas as pd 
 from cachetools import TTLCache 
@@ -2522,4 +2520,5 @@ if __name__ == "__main__":
     workers=int(os.environ.get("UVICORN_WORKERS", "2")),
     timeout_keep_alive=5
 )
+
 
