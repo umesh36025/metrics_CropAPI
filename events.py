@@ -2266,49 +2266,89 @@ async def sugarcane_harvest_endpoint(
     plantation_date: str | None = Query(None),
     end_date: str = Query(default_factory=lambda: date.today().strftime("%Y-%m-%d")),
 ):
- 
+
     if plot_name not in plot_dict:
         raise HTTPException(status_code=404, detail="Plot not found")
- 
+
     plot_data = plot_dict[plot_name]
     props = plot_data["properties"]
- 
+
+    # If plot has override status (e.g. from Excel), return it without requiring plantation_date or running EE
+    override_status = HARVEST_STATUS_OVERRIDES.get(plot_name)
+    if override_status is not None:
+        feature = {
+            "type": "Feature",
+            "geometry": {
+                "type": plot_data["geom_type"],
+                "coordinates": plot_data["original_coords"],
+            },
+            "properties": {
+                "plot_name": plot_name,
+                "plantation_date": props.get("plantation_date"),
+                "plantation_type": props.get("plantation_type"),
+                "end_date": end_date,
+                "harvest_date": None,
+                "has_harvest": None,
+                "harvest_status": override_status,
+                "image_count": 0,
+                "last_updated": datetime.now().isoformat(),
+                "source": "harvest_overrides",
+            },
+        }
+        return {
+            "type": "FeatureCollection",
+            "features": [feature],
+            "harvest_summary": {
+                "plantation_date": props.get("plantation_date"),
+                "plantation_type": props.get("plantation_type"),
+                "end_date": end_date,
+                "harvest_date": None,
+                "has_harvest": None,
+                "harvest_status": override_status,
+                "hpi_threshold": None,
+                "nhpi_threshold": None,
+                "ndvi_drop_threshold": None,
+                "source": "harvest_overrides",
+            },
+            "timeseries": [],
+        }
+
     auto_plantation_date = props.get("plantation_date")
     plantation_type = props.get("plantation_type")
- 
+
     if plantation_date is None:
         if not auto_plantation_date:
             raise HTTPException(status_code=400, detail="No plantation_date available")
         plantation_date = auto_plantation_date
- 
+
     plantation_dt = datetime.strptime(plantation_date, "%Y-%m-%d").date()
     end_dt = datetime.strptime(end_date, "%Y-%m-%d").date()
- 
+
     if end_dt < plantation_dt:
         raise HTTPException(status_code=400, detail="end_date < plantation_date")
- 
+
     geometry = plot_data["geometry"]
- 
+
     result = detect_sugarcane_harvest_for_plot(
         geometry=geometry,
         plantation_date=plantation_date,
         end_date=end_date,
     )
- 
+
     # ------------------------------
     # Plantation Age Logic
     # ------------------------------
     month_diff = (end_dt.year - plantation_dt.year) * 12 + (end_dt.month - plantation_dt.month)
- 
+
     plantation_rules = {
         "Adsali":      (17, 18),
         "Ratoon":      (10, 11),
         "Preseasonal": (14, 14),
         "Suru":        (12, 12),
     }
- 
+
     low, high = plantation_rules.get(plantation_type, (None, None))
- 
+
     if low is not None:
         if month_diff < low:
             status = "Growing"
@@ -2319,11 +2359,6 @@ async def sugarcane_harvest_endpoint(
     else:
         status = "Harvested" if result["has_harvest"] else "Growing"
 
-    # Excel override: if plot_name (field_id) exists in overrides, force that status
-    override_status = HARVEST_STATUS_OVERRIDES.get(plot_name)
-    if override_status:
-        status = override_status
-    
     feature = {
         "type": "Feature",
         "geometry": {
@@ -2498,12 +2533,13 @@ async def get_sync_status():
 
 @app.post("/refresh-from-django")
 async def refresh_from_django():
-    """Manually refresh all plots from Django - useful after Django restart"""
+    """Manually refresh all plots from Django and clear agroStats cache"""
     try:
         global plot_dict
         print("ðŸ”„ Manual refresh from Django requested for events.py...")
         plot_dict = plot_sync_service.get_plots_dict(force_refresh=True)
-        return {"status": "success", "message": f"Refreshed {len(plot_dict)} plots."}
+        agrostats_cache.clear()
+        return {"status": "success", "message": f"Refreshed {len(plot_dict)} plots and cleared agroStats cache."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to refresh from Django: {str(e)}")
 
@@ -2520,5 +2556,4 @@ if __name__ == "__main__":
     workers=int(os.environ.get("UVICORN_WORKERS", "2")),
     timeout_keep_alive=5
 )
-
 
