@@ -224,6 +224,7 @@
   "199_3": "Ready to harvest",
   "199_4": "Ready to harvest",
   "200_1": "Harvested",
+  "200_2": "Ready to harvest",
   "200_3": "Ready to harvest",
   "214_1": "Ready to harvest",
   "214_2": "Ready to harvest",
@@ -627,3 +628,4 @@
   "99999_22": "Harvested"
 
 }
+
