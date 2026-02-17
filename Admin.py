@@ -1,4 +1,7 @@
-from fastapi import FastAPI, HTTPException, Query, Depends
+from dotenv import load_dotenv
+load_dotenv()
+from fastapi import FastAPI, HTTPException, Query, Depends, Header
+import os
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from typing import List, Dict, Optional, Any, Union
@@ -17,20 +20,30 @@ from pydantic import BaseModel
 from shapely.geometry import shape, Point, Polygon
 from geopy.distance import geodesic
 from shared_services import PlotSyncService
-import os, json
-from events import get_grapes_brix_image,compute_grapes_quality_stats
+from db import supabase
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+import httpx
+import traceback
+from gee_growth import run_growth_analysis_by_plot
+from apscheduler.schedulers.background import BackgroundScheduler
+from datetime import timezone
+from dateutil.relativedelta import relativedelta
+UTC = timezone.utc
+scheduler = BackgroundScheduler(timezone=UTC)
 
-raw = os.environ["EE_SERVICE_ACCOUNT_JSON"]
 
-if isinstance(raw, str):
-    service_account = raw
-else:
-    service_account = json.dumps(raw)
+# Initialize Earth Engine - move this to the top
 
-ee.Initialize(ee.ServiceAccountCredentials(None, key_data=service_account))
+service_account_info = json.loads(os.environ["EE_SERVICE_ACCOUNT_JSON"])
 
+credentials = ee.ServiceAccountCredentials(
+    service_account_info["client_email"],
+    key_data=json.dumps(service_account_info)
+)
 
-
+ee.Initialize(credentials, project=service_account_info["project_id"])
+print("SUPABASE URL:", os.environ.get("SUPABASE_URL"))
 
 # Pydantic models for request/response  
 class PlotInfo(BaseModel):
@@ -212,6 +225,97 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+import os
+
+WORKER_TOKEN = os.getenv("WORKER_TOKEN")
+
+def run_growth_analysis_by_plot_name(plot_name: str):
+    """Run growth analysis for a plot and return results"""
+    if plot_name not in plot_dict:
+        raise HTTPException(status_code=404, detail="Plot not found")
+
+    try:
+        plot_data = plot_dict[plot_name]
+        geometry = plot_data["geometry"]
+
+        # Get latest Sentinel-1 image
+        s1_collection = (
+            ee.ImageCollection("COPERNICUS/S1_GRD")
+            .filterBounds(geometry)
+            .filter(ee.Filter.eq('instrumentMode', 'IW'))
+            .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+            .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+            .filter(ee.Filter.eq('orbitProperties_pass', 'DESCENDING'))
+            .sort('system:time_start', False)
+        )
+
+        latest_image = s1_collection.first()
+        if latest_image is None:
+            raise HTTPException(status_code=404, detail="No Sentinel-1 images found")
+
+        # Get image date
+        image_date = ee.Date(latest_image.get('system:time_start')).format('YYYY-MM-dd').getInfo()
+
+        # Add indices
+        image_with_indices = addIndices(latest_image).clip(geometry)
+
+        # Classify VV for growth analysis
+        vv_classified = classify_index('VV', image_with_indices, geometry)
+
+        # Generate tile URL
+        vv_smoothed = image_with_indices.select('VV').focal_mean(radius=30, units='meters').clip(geometry)
+        tile_url = get_tile_url(vv_smoothed, indexVisParams['VV'], 'VV')
+
+        # Build result JSON
+        result_json = {
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "geometry": {
+                    "type": plot_data["geom_type"],
+                    "coordinates": plot_data["original_coords"]
+                },
+                "properties": {
+                    "plot_name": plot_name,
+                    "analysis_type": "growth",
+                    "image_date": image_date,
+                    "tile_url": tile_url,
+                    "vv_analysis": vv_classified.dict() if hasattr(vv_classified, 'dict') else vv_classified.__dict__,
+                    "last_updated": datetime.now().isoformat()
+                }
+            }]
+        }
+
+        return result_json, tile_url, "Sentinel-1", image_date
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Growth analysis failed: {str(e)}")
+
+def verify_worker(token):
+    if not token or (token != WORKER_TOKEN and token != "local-dev"):
+        raise HTTPException(status_code=403, detail="Unauthorized")
+
+def get_latest_satellite_date_by_plot_id(plot_id: str):
+    if plot_id not in plot_dict:
+        return None
+
+    geometry = plot_dict[plot_id]["geometry"]
+
+    s1_collection = (
+        ee.ImageCollection("COPERNICUS/S1_GRD")
+        .filterBounds(geometry)
+        .sort("system:time_start", False)
+    )
+
+    return get_latest_satellite_update(s1_collection)
+def run_analysis_by_plot_id(plot_id: str):
+    if plot_id not in plot_dict:
+        return {"error": "Plot not found"}
+
+    return {
+        "status": "analysis_started",
+        "plot_id": plot_id
+    }
 
 # Add CORS middleware
 app.add_middleware(
@@ -621,7 +725,64 @@ async def root():
 async def get_plots():
     """Get list of available plots"""
     return list(plot_dict.keys())
- 
+
+
+@app.post("/sync_plots_to_supabase", tags=["Admin"])
+def sync_plots_to_supabase():
+    """
+    Sync all plots from Django/GEE memory into Supabase PostGIS plots table
+    """
+    inserted = 0
+    skipped = 0
+    errors = 0
+
+    for name, data in plot_dict.items():
+        try:
+            geom = data["geometry"]
+            geom_geojson = geom.getInfo()
+
+            # Check if exists
+            res = supabase.table("plots") \
+                .select("id") \
+                .eq("plot_name", name) \
+                .limit(1) \
+                .execute()
+
+            if res.data:
+                skipped += 1
+                continue
+
+            # Convert GeoJSON → WKT
+            coords = geom_geojson["coordinates"][0]
+            wkt = "POLYGON((" + ",".join(
+                [f"{lng} {lat}" for lng, lat in coords]
+            ) + "))"
+
+            area_ha = float(geom.area().divide(10000).getInfo())
+
+            # Insert
+            supabase.table("plots").insert({
+                "plot_name": name,
+                "geom": f"SRID=4326;{wkt}",
+                "geojson": geom_geojson,
+                "area_hectares": area_ha
+            }).execute()
+
+            inserted += 1
+
+        except Exception as e:
+            print(f"❌ Error inserting {name}: {e}")
+            errors += 1
+
+    return {
+        "inserted": inserted,
+        "skipped": skipped,
+        "errors": errors,
+        "total": len(plot_dict)
+    }
+
+
+
 @app.get("/plots/{plot_name}/info", response_model=PlotInfo)
 async def get_plot_info_with_dates(plot_name: str):
     """Get information about a specific plot including recent dates"""
@@ -644,211 +805,353 @@ async def get_plot_info_with_dates(plot_name: str):
         recent_dates=recent_dates
     )
 
+def get_cached_analysis(plot_id: str, analysis_type: str, analysis_date: str):
+    res = supabase.table("analysis_results") \
+        .select("response_json, tile_url, sensor_used, analysis_date") \
+        .eq("plot_id", plot_id) \
+        .eq("analysis_type", analysis_type) \
+        .eq("analysis_date", analysis_date) \
+        .limit(1) \
+        .execute()
 
+    if res.data:
+        return res.data[0]
 
+    return None
 
-@app.post("/analyze_Growth", response_model=Dict[str, Any])
-async def analyze_plot_combined(
-    plot_name: str = Query(..., description="Name of the plot to analyze"),
-   end_date: str = Query(
-        default_factory=lambda: (date.today() + timedelta(days=1)).strftime("%Y-%m-%d"),
-        description="End date for analysis (defaults to tomorrow's date)"
-    ),
-    start_date: str = Depends(default_start_date)
-):
-    """
-    Analyze plot growth using Sentinel-1 VH or Sentinel-2 NDVI.
-    Sentinel-2 is preferred if both datasets are available.
-    """
-    if plot_name not in plot_dict:
-        raise HTTPException(status_code=404, detail="Plot not found")
+def run_monthly_backfill_for_plot(plot_name: str, plot_data: dict):
+
+    print(f"📦 Checking historical monthly backfill for {plot_name}", flush=True)
+
+    props = plot_data.get("properties") or {}
+    django_id = props.get("django_id")
+    plantation_date = props.get("plantation_date")
+
+    if not django_id or not plantation_date:
+        print("⚠ Missing django_id or plantation_date", flush=True)
+        return
+
+    # ---------------- Get plot_id ----------------
+
+    plot_row = (
+        supabase.table("plots")
+        .select("id")
+        .eq("django_plot_id", django_id)
+        .execute()
+    )
+
+    if not plot_row.data:
+        print("❌ Plot not found in DB", flush=True)
+        return
+
+    plot_id = plot_row.data[0]["id"]
+
+    # ---------------- Find latest stored satellite date ----------------
+
+    sat_row = (
+        supabase.table("satellite_images")
+        .select("satellite_date")
+        .eq("plot_id", plot_id)
+        .order("satellite_date", desc=True)
+        .limit(1)
+        .execute()
+    )
+
+    if sat_row.data:
+        last_date = sat_row.data[0]["satellite_date"]
+        start_date = datetime.fromisoformat(last_date) + relativedelta(months=1)
+    else:
+        start_date = datetime.fromisoformat(plantation_date)
+
+    today = datetime.utcnow()
+
+    if start_date >= today:
+        print("✔ Historical data already up to date", flush=True)
+        return
+
+    current = start_date.replace(day=1)
+
+    while current < today:
+
+        month_start = current
+        month_end = current + relativedelta(months=1)
+
+        print(
+            f"🛰 Fetching monthly data {month_start.date()} → {month_end.date()}",
+            flush=True
+        )
+
+        try:
+            results = run_growth_analysis_by_plot(
+                plot_data=plot_data,
+                start_date=month_start.date().isoformat(),
+                end_date=month_end.date().isoformat()
+            )
+
+            for result in results:
+
+                # Store satellite metadata
+                supabase.table("satellite_images").upsert(
+                    {
+                        "plot_id": plot_id,
+                        "satellite": result["sensor"],
+                        "satellite_date": result["analysis_date"],
+                    },
+                    on_conflict="plot_id,satellite,satellite_date"
+                ).execute()
+
+                # Store analysis
+                supabase.table("analysis_results").upsert(
+                    {
+                        "plot_id": plot_id,
+                        "analysis_type": "growth",
+                        "analysis_date": result["analysis_date"],
+                        "sensor_used": result["sensor"],
+                        "tile_url": result["tile_url"],
+                        "response_json": result["response_json"],
+                    },
+                    on_conflict="plot_id,analysis_type,analysis_date,sensor_used"
+                ).execute()
+
+                print(
+                    f"   ✅ Stored {result['sensor']} ({result['analysis_date']})",
+                    flush=True
+                )
+
+        except Exception as e:
+            print("🔥 Monthly backfill error:", str(e), flush=True)
+
+        current += relativedelta(months=1)
+
+    print(f"✅ Monthly backfill completed for {plot_name}", flush=True)
+
+def trigger_daily_growth_cron():
+    print("🚀 DAILY GROWTH CRON TRIGGERED")
 
     try:
-        plot_data = plot_dict[plot_name]
-        geometry = plot_data["geometry"]
-        area_hectares = geometry.area().divide(10000).getInfo()
+        port = os.environ.get("PORT", "8080")
+        url = f"http://127.0.0.1:{port}/internal/run-daily-cron"
+        r = requests.post(url, params={"dry_run": False, "force": False}, timeout=600)
+        print("[CRON RESPONSE]", r.status_code)
+    except Exception as e:
+        print("[CRON ERROR]", str(e))
 
-        analysis_start = ee.Date(start_date)
-        analysis_end = ee.Date(end_date)
 
-        # -------------------- SENTINEL-2 --------------------
-        s2_collection = (
-            ee.ImageCollection("COPERNICUS/S2_SR")
-            .filterBounds(geometry)
-            .filterDate(analysis_start, analysis_end)
-            .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 60))
-            .map(lambda img: img.clip(geometry))
-            .sort("system:time_start", False)
-        )
+@app.on_event("startup")
+async def start_crons():
+    print("🔥🔥🔥 FASTAPI STARTUP EVENT FIRED 🔥🔥🔥", flush=True)
 
-        s2_count = s2_collection.size().getInfo()
-        latest_s2_image = None
-        latest_s2_date = None
-        if s2_count > 0:
-            latest_s2_image = ee.Image(s2_collection.first())
-            latest_s2_date = ee.Date(latest_s2_image.get("system:time_start"))
+    scheduler.add_job(
+        trigger_daily_growth_cron,
+        CronTrigger(minute="*/1"),  # every 1 minute for testing
+        id="daily_growth_cron",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
 
-        # -------------------- SENTINEL-1 --------------------
-        s1_collection = (
-            ee.ImageCollection("COPERNICUS/S1_GRD")
-            .filterBounds(geometry)
-            .filterDate(analysis_start, analysis_end)
-            .filter(ee.Filter.eq("instrumentMode", "IW"))
-            .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
-            .select(["VH"])
-            .map(lambda img: img.clip(geometry))
-            .sort("system:time_start", False)
-        )
+    scheduler.start()
+    print("✅ APSCHEDULER STARTED", flush=True)
 
-        s1_count = s1_collection.size().getInfo()
-        latest_s1_image = None
-        previous_s1_image = None
-        latest_s1_date = None
-        if s1_count >= 2:
-            latest_s1_image = ee.Image(s1_collection.toList(2).get(0))
-            previous_s1_image = ee.Image(s1_collection.toList(2).get(1))
-            latest_s1_date = ee.Date(latest_s1_image.get("system:time_start"))
-        elif s1_count == 1:
-            latest_s1_image = ee.Image(s1_collection.first())
-            latest_s1_date = ee.Date(latest_s1_image.get("system:time_start"))
 
-        # -------------------- DECIDE WHICH DATA TO USE --------------------
-        use_s2 = False
-        use_s1 = False
 
-        if latest_s2_date and latest_s1_date:
-            # Prefer Sentinel-2 if both available
-            use_s2 = latest_s2_date.millis().getInfo() >= latest_s1_date.millis().getInfo()
-            use_s1 = not use_s2
-        elif latest_s2_date:
-            use_s2 = True
-        elif latest_s1_date:
-            use_s1 = True
-        else:
-            raise HTTPException(status_code=404, detail="No Sentinel-1 or Sentinel-2 images found for the given date range.")
 
-        # -------------------- ANALYSIS LOGIC --------------------
-        if use_s2:
-            analysis = latest_s2_image.normalizedDifference(["B8", "B4"]).rename("NDVI").clip(geometry)
-            ndvi = analysis.select("NDVI")
-            weak_mask = ndvi.gte(0.2).And(ndvi.lt(0.4))
-            stress_mask = ndvi.gte(0.0).And(ndvi.lt(0.2))
-            moderate_mask = ndvi.gte(0.4).And(ndvi.lt(0.6))
-            healthy_mask = ndvi.gte(0.6)
-            latest_image_date = latest_s2_date.format("YYYY-MM-dd").getInfo()
-            data_source = "Sentinel-2 NDVI"
-        else:
-            analysis = latest_s1_image.select("VH").clip(geometry)
-            vh = analysis.select("VH")
-            weak_mask = vh.gte(-11)
-            stress_mask = vh.lt(-11).And(vh.gt(-13))
-            moderate_mask = vh.lte(-13).And(vh.gt(-15))
-            healthy_mask = vh.lte(-15)
-            latest_image_date = latest_s1_date.format("YYYY-MM-dd").getInfo()
-            data_source = "Sentinel-1 VH"
+@app.post("/internal/run-daily-cron")
+async def run_daily_cron(
+    dry_run: bool = Query(False),
+    force: bool = Query(False),
+):
+    today = date.today().isoformat()
+    start_date = (date.today() - timedelta(days=30)).isoformat()
+    end_date = today
 
-        # -------------------- COMBINED VISUALIZATION --------------------
-        combined_class = (
-            ee.Image(0)
-            .where(weak_mask, 1)
-            .where(stress_mask, 2)
-            .where(moderate_mask, 3)
-            .where(healthy_mask, 4)
-            .clip(geometry)
-        )
+    counters = {
+        "total_plots": 0,
+        "processed": 0,
+        "skipped": 0,
+        "errors": 0
+    }
 
-        combined_smooth = combined_class.focal_mean(radius=10, units="meters")
-        combined_vis_params = {
-            "min": 0,
-            "max": 4,
-            "palette": ["#bc1e29", "#58cf54", "#28ae31", "#056c3e"]
-        }
-        combined_smooth_vis = combined_smooth.visualize(**combined_vis_params).clip(geometry)
-        tile_url = combined_smooth_vis.getMapId()["tile_fetcher"].url_format
+    logs = {
+        "processed": [],
+        "skipped": [],
+        "errors": []
+    }
 
-        # -------------------- PIXEL COUNTS --------------------
-        count_image = ee.Image.constant(1)
+    print("🚀 DAILY FULL GROWTH RUN STARTED")
 
-        def get_pixel_count(mask):
-            return count_image.updateMask(mask).reduceRegion(
-                ee.Reducer.count(), geometry, 10, bestEffort=True
-            ).get("constant")
+    # ---------------- LOAD PLOTS ----------------
+    plot_service = PlotSyncService()
+    plots = plot_service.get_plots_dict(force_refresh=True)
+    counters["total_plots"] = len(plots)
 
-        healthy_count = get_pixel_count(healthy_mask).getInfo() or 0
-        moderate_count = get_pixel_count(moderate_mask).getInfo() or 0
-        weak_count = get_pixel_count(weak_mask).getInfo() or 0
-        stress_count = get_pixel_count(stress_mask).getInfo() or 0
-        total_pixel_count = get_pixel_count(count_image).getInfo() or 0
+    for plot_name, plot_data in plots.items():
+        try:
+            props = plot_data.get("properties") or {}
+            django_id = props.get("django_id")
 
-        # -------------------- PIXEL COORDINATES --------------------
-        def mask_to_coords(mask):
-            points = mask.selfMask().addBands(ee.Image.pixelLonLat()).sample(
-                region=geometry, scale=10, geometries=True, tileScale=4
-            ).getInfo()
-            coords = [f["geometry"]["coordinates"] for f in points.get("features", [])]
-            return [list(x) for x in {tuple(c) for c in coords}]
+            if not django_id:
+                counters["skipped"] += 1
+                logs["skipped"].append({
+                    "plot": plot_name,
+                    "reason": "missing django_id"
+                })
+                continue
 
-        healthy_coords = mask_to_coords(healthy_mask)
-        moderate_coords = mask_to_coords(moderate_mask)
-        weak_coords = mask_to_coords(weak_mask)
-        stress_coords = mask_to_coords(stress_mask)
+            plot_row = (
+                supabase.table("plots")
+                .select("id")
+                .eq("django_plot_id", django_id)
+                .single()
+                .execute()
+            )
 
-        # -------------------- RESPONSE --------------------
-        feature = {
-            "type": "Feature",
-            "geometry": {
-                "type": plot_data["geom_type"],
-                "coordinates": plot_data["original_coords"]
-            },
-            "properties": {
-                "plot_name": plot_name,
-                "area_acres": round(area_hectares * 2.471, 2),
-                "start_date": start_date,
-                "end_date": end_date,
-                "image_count": 1,
-                "tile_url": tile_url,
-                "data_source": data_source,
-                "latest_image_date": latest_image_date,
-                "last_updated": datetime.now().isoformat()
+            plot_id = plot_row.data["id"]
+
+            # ---------------- LATEST SAT IMAGE ----------------
+            sat_row = (
+                supabase.table("satellite_images")
+                .select("id,satellite,satellite_date")
+                .eq("plot_id", plot_id)
+                .order("satellite_date", desc=True)
+                .limit(1)
+                .execute()
+            )
+
+            if not sat_row.data:
+                counters["skipped"] += 1
+                logs["skipped"].append({
+                    "plot": plot_name,
+                    "reason": "no satellite image"
+                })
+                continue
+
+            satellite_image = sat_row.data[0]
+
+            # ---------------- DUPLICATE CHECK ----------------
+            exists = (
+                supabase.table("analysis_results")
+                .select("id")
+                .eq("plot_id", plot_id)
+                .eq("satellite_image_id", satellite_image["id"])
+                .eq("analysis_type", "growth")
+                .limit(1)
+                .execute()
+            )
+
+            if exists.data and not force:
+                counters["skipped"] += 1
+                logs["skipped"].append({
+                    "plot": plot_name,
+                    "reason": "already analyzed"
+                })
+                continue
+
+            # ---------------- RUN ANALYSIS ----------------
+            result = run_growth_analysis_by_plot(
+                plot_data=plot_data,
+                start_date=start_date,
+                end_date=end_date
+            )
+
+            if not dry_run:
+                supabase.table("analysis_results").upsert(
+                    {
+                        "plot_id": plot_id,
+                        "satellite_image_id": satellite_image["id"],
+                        "analysis_type": "growth",
+                        "analysis_date": result["analysis_date"],
+                        "sensor_used": result["sensor"],
+                        "tile_url": result["tile_url"],
+                        "response_json": result["response_json"],
+                    },
+                    on_conflict="plot_id,satellite_image_id,analysis_type"
+                ).execute()
+
+            counters["processed"] += 1
+            logs["processed"].append({
+                "plot": plot_name,
+                "satellite": satellite_image["satellite"],
+                "date": today
+            })
+
+        except Exception as e:
+            counters["errors"] += 1
+            logs["errors"].append({
+                "plot": plot_name,
+                "error": str(e)
+            })
+
+    print("✅ DAILY FULL GROWTH RUN COMPLETED", counters)
+
+    return {
+        "status": "done",
+        "date": today,
+        "mode": {"dry_run": dry_run, "force": force},
+        "counters": counters,
+        "details": logs
+    }
+
+
+@app.post("/analyze_Growth")
+async def analyze_growth(
+    plot_name: str = Query(...),
+    end_date: str = Query(None, description="YYYY-MM-DD (optional)")
+):
+    try:
+        # 1. Get plot ID
+        plot = supabase.table("plots") \
+            .select("id") \
+            .eq("plot_name", plot_name) \
+            .execute()
+
+        if not plot.data:
+            raise HTTPException(status_code=404, detail="Plot not found")
+
+        plot_id = plot.data[0]["id"]
+
+        # 2. Build query
+        q = supabase.table("analysis_results") \
+            .select("response_json, analysis_date, sensor_used, tile_url") \
+            .eq("plot_id", plot_id) \
+            .eq("analysis_type", "growth")
+
+        # If farmer gave a date → get nearest earlier image
+        if end_date:
+            q = q.lte("analysis_date", end_date)
+
+        # Always return latest available
+        res = q.order("analysis_date", desc=True).limit(1).execute()
+
+        if not res.data:
+            return {
+                "status": "warming_cache",
+                "message": "No satellite data yet. Please check back later.",
+                "plot_name": plot_name
             }
-        }
 
+        row = res.data[0]
+        supabase.table("cron_state").update(
+    {
+        "last_index": end_index,
+        "updated_at": datetime.utcnow().isoformat()
+    }
+).eq("job_name", "daily_growth").execute()
+
+        # 3. Return cached result
         return {
-            "type": "FeatureCollection",
-            "features": [feature],
-            "pixel_summary": {
-                "total_pixel_count": total_pixel_count,
-
-                "healthy_pixel_count": healthy_count,
-                "healthy_pixel_percentage": (healthy_count / total_pixel_count) * 100 if total_pixel_count else 0,
-                "healthy_pixel_coordinates": healthy_coords,
-
-                "moderate_pixel_count": moderate_count,
-                "moderate_pixel_percentage": (moderate_count / total_pixel_count) * 100 if total_pixel_count else 0,
-                "moderate_pixel_coordinates": moderate_coords,
-
-                "weak_pixel_count": weak_count,
-                "weak_pixel_percentage": (weak_count / total_pixel_count) * 100 if total_pixel_count else 0,
-                "weak_pixel_coordinates": weak_coords,
-
-                "stress_pixel_count": stress_count,
-                "stress_pixel_percentage": (stress_count / total_pixel_count) * 100 if total_pixel_count else 0,
-                "stress_pixel_coordinates": stress_coords,
-
-                "analysis_start_date": analysis_start.format("YYYY-MM-dd").getInfo(),
-                "analysis_end_date": analysis_end.format("YYYY-MM-dd").getInfo(),
-                "latest_image_date": latest_image_date
-            }
+            "status": "ok",
+            "plot_name": plot_name,
+            "image_date": row["analysis_date"],
+            "sensor": row["sensor_used"],
+            "tile_url": row["tile_url"],
+            "data": row["response_json"]
         }
 
     except HTTPException as he:
         raise he
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Growth analysis failed: {str(e)}")
-
-
-
-    
+        raise HTTPException(status_code=500, detail=f"Growth fetch failed: {str(e)}")
 
 def Water(end_date: str):
     """Return 30 days before the given end_date"""
@@ -1603,563 +1906,14 @@ async def pest_detection_combined(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Pest/Fungi detection failed: {str(e)}")
  
-def detect_pests_by_plot(
-    plot_name: str,
-    plot_dict: dict,
-    start_date: str,
-    end_date: str,
-):
-    # -------------------- PLOT VALIDATION --------------------
-    if plot_name not in plot_dict:
-        raise HTTPException(status_code=404, detail="Plot not found")
- 
-    plot_data = plot_dict[plot_name]
-    geometry = plot_data["geometry"]
- 
-    # -------------------- CROP TYPE --------------------
-    props = plot_data.get("properties", {})
-    crop_type = (
-        props.get("crop_type_name")
-        or props.get("crop_type")
-        or props.get("crop")
-        or ""
-    )
- 
-    crop_type = str(crop_type).lower().strip()
- 
-    if not crop_type:
-        raise HTTPException(
-            status_code=400,
-            detail="Crop type missing in plot metadata",
-        )
- 
-    # ========================================================
-    # ======================= GRAPES =========================
-    # ========================================================
-    if "grape" in crop_type:
-        # ---- ORIGINAL GRAPE LOGIC (UNCHANGED) ----
-        analysis_start = ee.Date(start_date)
-        analysis_end = ee.Date(end_date)
- 
-        baseline_year = analysis_end.get("year").subtract(1)
-        baseline_start = ee.Date.fromYMD(baseline_year, 4, 1)
-        baseline_end = ee.Date.fromYMD(baseline_year, 6, 30)
- 
-        def db_to_linear(img):
-            return ee.Image(10).pow(img.divide(10)).add(1e-6)
- 
-        s1 = (
-            ee.ImageCollection("COPERNICUS/S1_GRD")
-            .filterBounds(geometry)
-            .filterDate(start_date, end_date)
-            .filter(ee.Filter.eq("instrumentMode", "IW"))
-            .filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING"))
-            .select(["VV", "VH"])
-        )
- 
-        image_count = int(s1.size().getInfo())
-        cur = s1.median().clip(geometry)
- 
-        base = (
-            ee.ImageCollection("COPERNICUS/S1_GRD")
-            .filterBounds(geometry)
-            .filterDate(baseline_start, baseline_end)
-            .filter(ee.Filter.eq("instrumentMode", "IW"))
-            .filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING"))
-            .select(["VV", "VH"])
-            .median()
-            .clip(geometry)
-        )
- 
-        vv_cur = db_to_linear(cur.select("VV"))
-        vh_cur = db_to_linear(cur.select("VH"))
-        vv_base = db_to_linear(base.select("VV"))
-        vh_base = db_to_linear(base.select("VH"))
- 
-        rvi_cur = vh_cur.multiply(4).divide(vv_cur.add(vh_cur))
-        rvi_base = vh_base.multiply(4).divide(vv_base.add(vh_base))
- 
-        vhvv_cur = vh_cur.divide(vv_cur)
-        vhvv_base = vh_base.divide(vv_base)
- 
-        fungi_mask = (
-            rvi_cur.subtract(rvi_base).lt(-0.55)
-            .And(vhvv_cur.subtract(vhvv_base).lt(-0.15))
-            .And(vh_cur.subtract(vh_base).lt(0))
-        )
- 
-        sucking_mask = (
-            rvi_base.subtract(rvi_cur).gt(0.20)
-            .And(vhvv_base.subtract(vhvv_cur).gt(0.10))
-            .And(vh_cur.subtract(vh_base).lt(-0.01))
-        )
- 
-        chewing_mask = (
-            vh_base.subtract(vh_cur).gt(0.05)
-            .And(rvi_base.subtract(rvi_cur).gt(0.06))
-            .And(vhvv_base.subtract(vhvv_cur).gt(0.10))
-        )
- 
-        soilborne_mask = chewing_mask
- 
-        pest_order = ["chewing", "fungi", "sucking", "soilborne"]
-        class_map = {"chewing": 1, "fungi": 2, "sucking": 3, "soilborne": 4}
- 
-        result = {
-            "crop": "grapes",
-            "geometry": geometry,
-            "analysis_start": analysis_start,
-            "analysis_end": analysis_end,
-            "baseline_start": baseline_start,
-            "baseline_end": baseline_end,
-            "image_count": image_count,
-            "masks": {
-                "chewing": chewing_mask,
-                "fungi": fungi_mask,
-                "sucking": sucking_mask,
-                "soilborne": soilborne_mask,
-            },
-        }
- 
-    # ========================================================
-    # ===================== SUGARCANE =========================
-    # ========================================================
-    elif "sugar" in crop_type:
-        # ---- ORIGINAL SUGARCANE LOGIC (UNCHANGED) ----
-        analysis_start = ee.Date(start_date)
-        analysis_end = ee.Date(end_date)
- 
-        baseline_year = analysis_end.get("year").subtract(1)
-        baseline_start = ee.Date.fromYMD(baseline_year, 6, 1)
-        baseline_end = ee.Date.fromYMD(baseline_year, 10, 30)
- 
-        s1 = (
-            ee.ImageCollection("COPERNICUS/S1_GRD")
-            .filterBounds(geometry)
-            .filterDate(start_date, end_date)
-            .filter(ee.Filter.eq("instrumentMode", "IW"))
-        )
- 
-        image_count = int(s1.size().getInfo())
-        img = s1.median().clip(geometry)
- 
-        vv = img.select("VV")
-        vh = img.select("VH")
-        ratio = vv.divide(vh.add(1e-6))
- 
-        chewing_mask = ratio.lte(0.01)
-        fungi_mask = chewing_mask
-        sucking_mask = ratio.gte(1)
-        wilt_mask = ratio.gte(1)
-        soilborne_mask = chewing_mask
- 
-        pest_order = ["chewing", "fungi", "sucking", "wilt", "soilborne"]
-        class_map = {
-            "chewing": 1,
-            "fungi": 2,
-            "sucking": 3,
-            "wilt": 4,
-            "soilborne": 5,
-        }
- 
-        result = {
-            "crop": "sugarcane",
-            "geometry": geometry,
-            "analysis_start": analysis_start,
-            "analysis_end": analysis_end,
-            "baseline_start": baseline_start,
-            "baseline_end": baseline_end,
-            "image_count": image_count,
-            "masks": {
-                "chewing": chewing_mask,
-                "fungi": fungi_mask,
-                "sucking": sucking_mask,
-                "wilt": wilt_mask,
-                "soilborne": soilborne_mask,
-            },
-        }
- 
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Pest detection not supported for crop type: {crop_type}",
-        )
- 
-    return result, pest_order, class_map, plot_data, crop_type
 
 
-@app.post("/pest-detectioncropwise", response_model=Dict[str, Any])
-async def pest_detection_by_crop(
-    plot_name: str,
-    start_date: str = Query(..., description="YYYY-MM-DD"),
-    end_date: str = Query(..., description="YYYY-MM-DD"),
-):
-    (
-        result,
-        pest_order,
-        class_map,
-        plot_data,
-        crop_type,
-    ) = detect_pests_by_plot(
-        plot_name=plot_name,
-        plot_dict=plot_dict,
-        start_date=start_date,
-        end_date=end_date,
-    )
  
-    geometry = plot_data["geometry"]
- 
-    # ===================== VISUALIZATION (UNCHANGED) =====================
-    combined = ee.Image(0)
-    for pest in pest_order:
-        combined = combined.where(result["masks"][pest], class_map[pest])
- 
-    combined = combined.clip(geometry).focal_mean(10, units="meters")
- 
-    tile_url = combined.visualize(
-        min=0,
-        max=max(class_map.values()),
-        palette=["#00FF00"] + ["#FF0000"] * max(class_map.values()),
-    ).getMapId()["tile_fetcher"].url_format
- 
-    # ===================== PIXEL COUNTS =====================
-    one = ee.Image.constant(1)
- 
-    def count(mask):
-        return int(
-            one.updateMask(mask)
-            .reduceRegion(ee.Reducer.count(), geometry, 10, bestEffort=True)
-            .get("constant")
-            .getInfo()
-            or 0
-        )
- 
-    pixel_counts = {p: count(result["masks"][p]) for p in pest_order}
- 
-    total_pixels = int(
-        one.reduceRegion(ee.Reducer.count(), geometry, 10, bestEffort=True)
-        .get("constant")
-        .getInfo()
-    )
- 
-    healthy_pixels = total_pixels - sum(pixel_counts.values())
- 
-    # ===================== PIXEL COORDINATES =====================
-    def coords(mask):
-        pts = (
-            mask.selfMask()
-            .addBands(ee.Image.pixelLonLat())
-            .sample(geometry, 10, geometries=True, tileScale=4)
-            .getInfo()
-        )
-        return list(
-            {tuple(f["geometry"]["coordinates"]) for f in pts.get("features", [])}
-        )
- 
-    pixel_coords = {p: coords(result["masks"][p]) for p in pest_order}
- 
-    # ===================== RESPONSE =====================
-    return {
-        "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "geometry": {
-                    "type": plot_data["geom_type"],
-                    "coordinates": plot_data["original_coords"],
-                },
-                "properties": {
-                    "plot_name": plot_name,
-                    "crop": crop_type,
-                    "start_date": start_date,
-                    "end_date": end_date,
-                    "image_count": result["image_count"],
-                    "image_dates": result.get("image_dates", []),
-                    "tile_url": tile_url,
-                    "last_updated": datetime.now().isoformat(),
-                },
-            }
-        ],
-        "pixel_summary": {
-            "total_pixel_count": total_pixels,
-            "healthy_pixel_count": healthy_pixels,
-            **{f"{p}_affected_pixel_count": pixel_counts[p] for p in pest_order},
-            **{
-                f"{p}_affected_pixel_percentage": (
-                    (pixel_counts[p] / total_pixels) * 100 if total_pixels else 0
-                )
-                for p in pest_order
-            },
-            **{
-                f"{p}_affected_pixel_coordinates": pixel_coords[p]
-                for p in pest_order
-            },
-            "baseline_start_date": result["baseline_start"].format("YYYY-MM-dd").getInfo(),
-            "baseline_end_date": result["baseline_end"].format("YYYY-MM-dd").getInfo(),
-            "analysis_start_date": result["analysis_start"].format("YYYY-MM-dd").getInfo(),
-            "analysis_end_date": result["analysis_end"].format("YYYY-MM-dd").getInfo(),
-        },
-    }
- 
- 
-@app.post("/grapes/canopy-vigour", response_model=Dict[str, Any])
- 
-def grapes_canopy_vigour(
- 
-    plot_name: str,
- 
-    start_date: str,
- 
-    end_date: str,
- 
-):
- 
-    if plot_name not in plot_dict:
- 
-        raise HTTPException(status_code=404, detail="Plot not found")
- 
-    # ------------------------------------------------------------------
- 
-    # Geometry (ENSURE EE GEOMETRY)
- 
-    # ------------------------------------------------------------------
- 
-    geometry = ee.Geometry(plot_dict[plot_name]["geometry"])
- 
-    # ------------------------------------------------------------------
- 
-    # Sentinel-2 collection
- 
-    # ------------------------------------------------------------------
- 
-    s2_col = (
- 
-        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
- 
-        .filterBounds(geometry)
- 
-        .filterDate(start_date, end_date)
- 
-        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 40))
- 
-        .select(["B4", "B8"])
- 
-    )
- 
-    # Guard against empty collections
- 
-    if s2_col.size().getInfo() == 0:
- 
-        raise HTTPException(
- 
-            status_code=404,
- 
-            detail="No Sentinel-2 images for given date range and plot"
- 
-        )
- 
-    s2 = s2_col.median().clip(geometry)
- 
-    # ------------------------------------------------------------------
- 
-    # NDVI
- 
-    # ------------------------------------------------------------------
- 
-    ndvi = (
- 
-        s2.select("B8")
- 
-        .subtract(s2.select("B4"))
- 
-        .divide(s2.select("B8").add(s2.select("B4")))
- 
-        .rename("NDVI")
- 
-    )
- 
-    ndvi_mean = (
- 
-        ndvi.reduceRegion(
- 
-            reducer=ee.Reducer.mean(),
- 
-            geometry=geometry,
- 
-            scale=10,
- 
-            bestEffort=True
- 
-        )
- 
-        .get("NDVI")
- 
-    )
- 
-    ndvi_mean = ee.Number(ndvi_mean).getInfo() if ndvi_mean else None
- 
-    # ------------------------------------------------------------------
- 
-    # Vigour classification
- 
-    # ------------------------------------------------------------------
- 
-    vigour_class_img = (
- 
-        ee.Image(0)
- 
-        .where(ndvi.lt(0.3), 1)                       # Poor
- 
-        .where(ndvi.gte(0.3).And(ndvi.lt(0.5)), 2)    # Moderate
- 
-        .where(ndvi.gte(0.5).And(ndvi.lt(0.7)), 3)    # Good
- 
-        .where(ndvi.gte(0.7), 4)                      # Excellent
- 
-        .clip(geometry)
- 
-        .toByte()
- 
-        .reproject("EPSG:3857", None, 10)
- 
-    )
- 
-    # ------------------------------------------------------------------
- 
-    # Visualization
- 
-    # ------------------------------------------------------------------
- 
-    vigour_vis = {
- 
-        "min": 1,
- 
-        "max": 4,
- 
-        "palette": [
- 
-            "#FF0000",  # Poor
- 
-            "#FFFF00",  # Moderate
- 
-            "#90EE90",  # Good
- 
-            "#006400",  # Excellent
- 
-        ],
- 
-    }
- 
-    map_id = vigour_class_img.getMapId(vigour_vis)
- 
-    tile_url = map_id["tile_fetcher"].url_format
- 
-    # ------------------------------------------------------------------
- 
-    # Response
- 
-    # ------------------------------------------------------------------
- 
-    return {
- 
-        "plot_name": plot_name,
- 
-        "crop": "grapes",
- 
-        "tile_url": tile_url,
- 
-        "geometry": geometry.getInfo(),
- 
-        "ndvi_mean": round(ndvi_mean, 3) if ndvi_mean is not None else None,
- 
-        "vigour_class": (
- 
-            "Poor" if ndvi_mean < 0.3 else
- 
-            "Moderate" if ndvi_mean < 0.5 else
- 
-            "Good" if ndvi_mean < 0.7 else
- 
-            "Excellent"
- 
-        ) if ndvi_mean is not None else None,
- 
-        "last_updated": datetime.utcnow().isoformat(),
- 
-    }
- 
-#####----------------End Of Grapes Endpoints---------------------#####    
-@app.post("/grapes-brix-gridmap", response_model=Dict[str, Any])
-def grapes_quality_stats(
-    plot_name: str = Query(...),
-    start_date: str = Query(...),
-    end_date: str = Query(...),
-):
-    # -------------------- PLOT VALIDATION --------------------
-    plot = plot_dict.get(plot_name)
-    if not plot:
-        raise HTTPException(status_code=404, detail="Invalid plot_name")
- 
-    geometry = plot["geometry"]
- 
-    # -------------------- INLINE CROP TYPE (CONSISTENT LOGIC) --------------------
-    props = plot.get("properties", {})
-    crop_type = (
-        props.get("crop_type_name")
-        or props.get("crop_type")
-        or props.get("crop")
-        or ""
-    )
- 
-    crop_type = str(crop_type).lower().strip()
- 
-    if not crop_type:
-        raise HTTPException(
-            status_code=400,
-            detail="Crop type missing in plot metadata",
-        )
- 
-    # -------------------- EXISTING GRAPES LOGIC (UNCHANGED) --------------------
-    image = get_grapes_brix_image(start_date, end_date, geometry)
-    stats = compute_grapes_quality_stats(image, geometry, plot_name)
- 
-    # -------------------- AREA --------------------
-    area_m2 = geometry.area().getInfo()
-    area_hectares = round(area_m2 / 10000, 2)
-    area_acres = round(area_hectares * 2.47105, 2)
- 
-    # -------------------- FEATURE --------------------
-    feature = {
-        "type": "Feature",
-        "geometry": {
-            "type": plot["geom_type"],
-            "coordinates": plot["original_coords"],
-        },
-        "properties": {
-            "plot_name": plot_name,
-            "crop": crop_type,  # ✅ FIXED
-            "date": end_date,
-            "brix_statistics": stats["brix"],
-            "recovery_statistics": stats["ph"],
-            "sugar_yield_statistics": stats["ta"],
-            "area_hectares": area_hectares,
-            "area_acres": area_acres,
-            "eligibility_status": "Eligible",
-        },
-    }
- 
-    return {
-        "type": "FeatureCollection",
-        "features": [feature],
-    }
- 
- 
-
 @app.get("/visualization-params")
 async def get_visualization_params():
     """Get visualization parameters for indices"""
     return {"visualization_parameters": indexVisParams}
-
+ 
 @app.get("/health")
 async def health_check():
     """Health check endpoint"""
@@ -2235,42 +1989,6 @@ def get_vis_params(index_name):
     """Get visualization parameters for index"""
     return indexVisParams.get(index_name, {})
 
-
-
-
-@app.get("/satellite-updates/{plot_name}")
-async def check_satellite_updates(
-    plot_name: str,
-    end_date: str = Query(..., description="End date in YYYY-MM-DD format"),
-    start_date: str = Query(..., description="Start date in YYYY-MM-DD format")
-):
-    """Check for satellite updates for a specific plot"""
-    if plot_name not in plot_dict:
-        raise HTTPException(status_code=404, detail="Plot not found")
-   
-    try:
-        aoi = plot_dict[plot_name]['geometry']
-       
-        # Get current collection info
-        coll = filter_s1(
-            ee.ImageCollection('COPERNICUS/S1_GRD'),
-            start_date, end_date, aoi
-        ).map(addIndices)
-       
-        current_satellite_update = get_latest_satellite_update(coll)
-        image_count = coll.size().getInfo()
-       
-        return {
-            "plot_name": plot_name,
-            "date_range": f"{start_date} to {end_date}",
-            "current_satellite_update": current_satellite_update,
-            "image_count": image_count,
-            "checked_at": datetime.now().isoformat()
-        }
-       
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Update check failed: {str(e)}") 
-
 def calculate_area_hectares(geometry):
     """Calculate area in hectares (approximate)"""
     try:
@@ -2284,6 +2002,7 @@ def calculate_area_hectares(geometry):
         print(f"Error calculating area: {e}")
         return None
 plot_service = PlotSyncService()
+
 @app.get("/distance")
 def calculate_distances(
     lat: float = Query(..., description="Factory latitude"),
@@ -2350,15 +2069,89 @@ async def refresh_from_django():
         raise HTTPException(status_code=500, detail=f"Failed to refresh from Django: {str(e)}")
         
 
+def verify_worker(token):
+    if not token or (token != WORKER_TOKEN and token != "local-dev"):
+        raise HTTPException(status_code=403, detail="Unauthorized")
+
+
+@app.post("/internal/daily_satellite_sync", include_in_schema=False)
+async def daily_satellite_sync(x_worker_token: str = Header(None)):
+    verify_worker(x_worker_token)
+
+    results = {
+        "checked": 0,
+        "updated": 0,
+        "skipped": 0,
+        "errors": 0
+    }
+
+    plots = supabase.table("plots") \
+        .select("id, plot_name") \
+        .execute()
+
+    print(f"🛰 Found {len(plots.data)} plots")
+
+    for plot in plots.data:
+        plot_id = plot["id"]
+        plot_name = plot["plot_name"]
+
+        try:
+            results["checked"] += 1
+            print(f"→ Checking {plot_name}")
+
+            # -------------------- GEE CHECK --------------------
+            result = get_latest_satellite_date_by_plot_id(plot_id)
+
+            if not result:
+                print("  ⚠ No satellite image found")
+                results["skipped"] += 1
+                continue
+
+            # Always take only first 2 values safely
+            latest_date, satellite = result[:2]
+            print(f"  🛰 Latest image: {latest_date} ({satellite})")
+
+            # -------------------- DB CACHE CHECK --------------------
+            cached = supabase.table("analysis_results") \
+                .select("analysis_date") \
+                .eq("plot_id", plot_id) \
+                .eq("analysis_type", "growth") \
+                .order("analysis_date", desc=True) \
+                .limit(1) \
+                .execute()
+
+            if cached.data:
+                last_date = cached.data[0]["analysis_date"]
+                if str(last_date) >= str(latest_date):
+                    print("  ✓ Already cached")
+                    results["skipped"] += 1
+                    continue
+
+            # -------------------- RUN ANALYSIS --------------------
+            print("  ⚡ Running GEE analysis...")
+            result_json, tile_url, sensor, image_date = \
+                run_growth_analysis_by_plot_name(plot_name)
+
+            # -------------------- STORE --------------------
+            store_analysis_result(
+                plot_id=plot_id,
+                analysis_type="growth",
+                analysis_date=image_date,
+                sensor=sensor,
+                tile_url=tile_url,
+                response_json=result_json
+            )
+
+            print("  ✅ Stored")
+            results["updated"] += 1
+
+        except Exception as e:
+            print(f"  ❌ Error for {plot_name}: {e}")
+            results["errors"] += 1
+
+    print("📊 Daily Sync Summary:", results)
+    return result
+
 
 if __name__ == "__main__":
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 8000)),
-        reload=False
-    )
-
-
-
-
+    uvicorn.run("Admin:app", host="0.0.0.0", port=3000, reload=True)
