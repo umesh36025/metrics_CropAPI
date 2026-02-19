@@ -5,7 +5,7 @@ import ee
 import numpy as np
 import math
 
-# ------------------------------
+# -----------------------------
 # Helpers: safe rounding & JSON sanitization=
 # ------------------------------
 
@@ -188,4 +188,5 @@ class PlotSyncService:
 
 
     
+
 
