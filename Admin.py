@@ -2132,7 +2132,9 @@ async def health_check():
     """Health check endpoint"""
     return {
         "status": "healthy",
-        "timestamp": datetime.now().isoformat()
+        "timestamp": datetime.now().isoformat(),
+        "metrics_endpoint": "/metrics",
+        "prometheus_enabled": True
     }
  
 @app.get("/plots/{plot_name}/tiles")
@@ -2329,8 +2331,25 @@ if __name__ == "__main__":
 # Prometheus Metrics Endpoint
 # ------------------------------
 @app.get("/metrics")
-def metrics():
-    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+async def metrics():
+    """Prometheus metrics endpoint - accessible without authentication"""
+    try:
+        metrics_data = generate_latest()
+        return Response(
+            content=metrics_data,
+            media_type=CONTENT_TYPE_LATEST,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0"
+            }
+        )
+    except Exception as e:
+        print(f"Error generating metrics: {e}")
+        return Response(
+            content=f"Error generating metrics: {str(e)}",
+            status_code=500
+        )
 
 
 

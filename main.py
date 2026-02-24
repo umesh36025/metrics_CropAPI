@@ -1076,8 +1076,25 @@ async def health_check():
 # ------------------------------
 
 @app.get("/metrics")
-def metrics():
-    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)    
+async def metrics():
+    """Prometheus metrics endpoint - accessible without authentication"""
+    try:
+        metrics_data = generate_latest()
+        return Response(
+            content=metrics_data,
+            media_type=CONTENT_TYPE_LATEST,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0"
+            }
+        )
+    except Exception as e:
+        print(f"Error generating metrics: {e}")
+        return Response(
+            content=f"Error generating metrics: {str(e)}",
+            status_code=500
+        )    
 
 @app.get("/plots/refresh")
 async def refresh_plots():
