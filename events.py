@@ -1188,19 +1188,29 @@ app = FastAPI(
     version="4.0.0"
 )
 # ------------------------------
-# Prometheus Metrics
+# Prometheus Metrics (with duplicate prevention)
 # ------------------------------
-REQUEST_COUNT = Counter(
-    "http_requests_total",
-    "Total HTTP Requests",
-    ["method", "endpoint", "status"]
-)
+try:
+    REQUEST_COUNT = Counter(
+        "http_requests_total_events",
+        "Total HTTP Requests for Events API",
+        ["method", "endpoint", "status"]
+    )
+except ValueError:
+    # Metric already registered, get existing one
+    from prometheus_client import REGISTRY
+    REQUEST_COUNT = REGISTRY._names_to_collectors.get("http_requests_total_events")
 
-REQUEST_LATENCY = Histogram(
-    "http_request_duration_seconds",
-    "Request latency",
-    ["endpoint"]
-)
+try:
+    REQUEST_LATENCY = Histogram(
+        "http_request_duration_seconds_events",
+        "Request latency for Events API",
+        ["endpoint"]
+    )
+except ValueError:
+    # Metric already registered, get existing one
+    from prometheus_client import REGISTRY
+    REQUEST_LATENCY = REGISTRY._names_to_collectors.get("http_request_duration_seconds_events")
  
 app.add_middleware(
     CORSMiddleware,

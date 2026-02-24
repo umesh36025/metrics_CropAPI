@@ -15,19 +15,27 @@ from cachetools import TTLCache
 
 app = FastAPI(title="Forecast Weather API")
 # ------------------------------
-# Prometheus Metrics
+# Prometheus Metrics (with unique names for Forecast API)
 # ------------------------------
-REQUEST_COUNT = Counter(
-    "http_requests_total",
-    "Total HTTP Requests",
-    ["method", "endpoint", "status"]
-)
+try:
+    REQUEST_COUNT = Counter(
+        "http_requests_total_forecast",
+        "Total HTTP Requests for Forecast API",
+        ["method", "endpoint", "status"]
+    )
+except ValueError:
+    from prometheus_client import REGISTRY
+    REQUEST_COUNT = REGISTRY._names_to_collectors.get("http_requests_total_forecast")
 
-REQUEST_LATENCY = Histogram(
-    "http_request_duration_seconds",
-    "Request latency",
-    ["endpoint"]
-) 
+try:
+    REQUEST_LATENCY = Histogram(
+        "http_request_duration_seconds_forecast",
+        "Request latency for Forecast API",
+        ["endpoint"]
+    )
+except ValueError:
+    from prometheus_client import REGISTRY
+    REQUEST_LATENCY = REGISTRY._names_to_collectors.get("http_request_duration_seconds_forecast") 
 # Allow CORS (for frontend use)
 app.add_middleware(
     CORSMiddleware,

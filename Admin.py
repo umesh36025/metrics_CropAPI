@@ -217,19 +217,27 @@ app = FastAPI(
     lifespan=lifespan
 )
 # ------------------------------
-# Prometheus Metrics
+# Prometheus Metrics (with unique names for Admin API)
 # ------------------------------
-REQUEST_COUNT = Counter(
-    "http_requests_total",
-    "Total HTTP Requests",
-    ["method", "endpoint", "status"]
-)
+try:
+    REQUEST_COUNT = Counter(
+        "http_requests_total_admin",
+        "Total HTTP Requests for Admin API",
+        ["method", "endpoint", "status"]
+    )
+except ValueError:
+    from prometheus_client import REGISTRY
+    REQUEST_COUNT = REGISTRY._names_to_collectors.get("http_requests_total_admin")
 
-REQUEST_LATENCY = Histogram(
-    "http_request_duration_seconds",
-    "Request latency",
-    ["endpoint"]
-)
+try:
+    REQUEST_LATENCY = Histogram(
+        "http_request_duration_seconds_admin",
+        "Request latency for Admin API",
+        ["endpoint"]
+    )
+except ValueError:
+    from prometheus_client import REGISTRY
+    REQUEST_LATENCY = REGISTRY._names_to_collectors.get("http_request_duration_seconds_admin")
 
 # Add CORS middleware
 app.add_middleware(
