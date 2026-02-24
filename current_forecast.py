@@ -1,3 +1,7 @@
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+from fastapi import Request
+from fastapi.responses import Response
+import time
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 import httpx, uvicorn
@@ -10,7 +14,20 @@ from cachetools import TTLCache
 
 
 app = FastAPI(title="Forecast Weather API")
- 
+# ------------------------------
+# Prometheus Metrics
+# ------------------------------
+REQUEST_COUNT = Counter(
+    "http_requests_total",
+    "Total HTTP Requests",
+    ["method", "endpoint", "status"]
+)
+
+REQUEST_LATENCY = Histogram(
+    "http_request_duration_seconds",
+    "Request latency",
+    ["endpoint"]
+) 
 # Allow CORS (for frontend use)
 app.add_middleware(
     CORSMiddleware,
@@ -19,6 +36,27 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# ------------------------------
+# Prometheus Middleware
+# ------------------------------
+@app.middleware("http")
+async def prometheus_middleware(request: Request, call_next):
+    start_time = time.time()
+
+    response = await call_next(request)
+
+    duration = time.time() - start_time
+    endpoint = request.url.path
+
+    REQUEST_COUNT.labels(
+        method=request.method,
+        endpoint=endpoint,
+        status=response.status_code
+    ).inc()
+
+    REQUEST_LATENCY.labels(endpoint=endpoint).observe(duration)
+
+    return response
  
 # Cache: max 100 entries, TTL = 7200 sec (2 hours)
 cache = TTLCache(maxsize=1000, ttl=7200)
@@ -139,3 +177,9 @@ if __name__ == "__main__":
     port = int(os.environ["PORT"])
     uvicorn.run(app, host="0.0.0.0", port=port)
 
+# ------------------------------
+# Prometheus Metrics Endpoint
+# ------------------------------
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)

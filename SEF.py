@@ -1,3 +1,7 @@
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+from fastapi import Request
+from fastapi.responses import Response
+import time
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -364,6 +368,20 @@ app = FastAPI(
     description="API for analyzing vegetation health using Sentinel-1 SAR data",
     version="1.0.0"
 )
+# ------------------------------
+# Prometheus Metrics
+# ------------------------------
+REQUEST_COUNT = Counter(
+    "http_requests_total",
+    "Total HTTP Requests",
+    ["method", "endpoint", "status"]
+)
+
+REQUEST_LATENCY = Histogram(
+    "http_request_duration_seconds",
+    "Request latency",
+    ["endpoint"]
+)
  
 # Add CORS middleware
 app.add_middleware(
@@ -373,6 +391,27 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# ------------------------------
+# Prometheus Middleware
+# ------------------------------
+@app.middleware("http")
+async def prometheus_middleware(request: Request, call_next):
+    start_time = time.time()
+
+    response = await call_next(request)
+
+    duration = time.time() - start_time
+    endpoint = request.url.path
+
+    REQUEST_COUNT.labels(
+        method=request.method,
+        endpoint=endpoint,
+        status=response.status_code
+    ).inc()
+
+    REQUEST_LATENCY.labels(endpoint=endpoint).observe(duration)
+
+    return response
  
 # Initialize analyzer
 analyzer = VegetationHealthAnalyzer()
@@ -851,6 +890,11 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", 8000)),
         reload=False
     )
-
+# ------------------------------
+# Prometheus Metrics Endpoint
+# ------------------------------
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
